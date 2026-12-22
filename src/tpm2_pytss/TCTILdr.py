@@ -1,56 +1,43 @@
 # SPDX-License-Identifier: BSD-2
 
-from ._libtpm2_pytss import lib, ffi
 from .TCTI import TCTI
-from .internal.utils import _chkrc
+from .internal.tcti import create_transport, is_supported
 
 
 class TCTILdr(TCTI):
     def __init__(self, name=None, conf=None):
-
-        self._ctx_pp = ffi.new("TSS2_TCTI_CONTEXT **")
-
         if name is None:
-            name = ffi.NULL
+            name = b""
         elif isinstance(name, str):
             name = name.encode()
 
         if conf is None:
-            conf = ffi.NULL
+            conf = b""
         elif isinstance(conf, str):
             conf = conf.encode()
 
-        if not isinstance(name, (bytes, type(ffi.NULL))):
+        if not isinstance(name, bytes):
             raise TypeError(f"name must be of type bytes, got {type(name)}")
 
-        if not isinstance(conf, (bytes, type(ffi.NULL))):
-            raise TypeError(f"conf must be of type bytes, got {type(name)}")
+        if not isinstance(conf, bytes):
+            raise TypeError(f"conf must be of type bytes, got {type(conf)}")
 
-        _chkrc(lib.Tss2_TctiLdr_Initialize_Ex(name, conf, self._ctx_pp))
-        super().__init__(self._ctx_pp[0])
+        transport = None
+        if name:
+            transport = create_transport(name.decode(), conf.decode() if conf else None)
 
-        self._name = name.decode() if name else ""
+        if transport is None:
+            raise RuntimeError(
+                "a device, swtpm, or mssim TCTI is required by the Python implementation"
+            )
+        super().__init__(transport=transport)
+        self._name = name.decode()
         self._conf = conf.decode() if conf else ""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, _type, value, traceback):
-        self.close()
-
-    def close(self):
-        lib.Tss2_TctiLdr_Finalize(self._ctx_pp)
-        self._ctx = ffi.NULL
 
     @classmethod
     def parse(cls, tcti_name_conf: str):
-
-        chunks = tcti_name_conf.split(":", 1)
-        if len(chunks) > 2:
-            raise RuntimeError(f"Expected only 1 : in TCTI str, got {len(chunks)}")
-        name = chunks[0]
-        conf = chunks[1] if len(chunks) == 2 else None
-
+        name, separator, conf = tcti_name_conf.partition(":")
+        conf = conf if separator else None
         return cls(name, conf)
 
     @property
@@ -75,16 +62,4 @@ class TCTILdr(TCTI):
         Returns:
            True if the interface is available
         """
-        ctx_pp = ffi.new("TSS2_TCTI_INFO **")
-
-        if name is None:
-            name = ffi.NULL
-        elif isinstance(name, str):
-            name = name.encode()
-
-        ret = lib.Tss2_TctiLdr_GetInfo(name, ctx_pp)
-        if ret != lib.TPM2_RC_SUCCESS:
-            return False
-
-        lib.Tss2_TctiLdr_FreeInfo(ctx_pp)
-        return True
+        return name is None or is_supported(name)

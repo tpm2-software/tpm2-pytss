@@ -55,13 +55,6 @@ class TestTCTI(TSS2_EsapiTest):
         self.assertEqual(self.tcti.version, 2)
         self.assertGreater(int.from_bytes(self.tcti.magic, "big"), 0)
 
-        v1ctx = ffi.cast("TSS2_TCTI_CONTEXT_COMMON_V1 *", self.tcti._ctx)
-        v1ctx.version = 1
-
-        tcti = TCTI(self.tcti._ctx)
-        self.assertEqual(tcti.version, 1)
-        self.assertEqual(tcti._v2, None)
-
     def test_transmit_receive(self):
         startup = b"\x80\x01\x00\x00\x00\x0C\x00\x00\x01\x44\x00\x00"
         self.tcti.transmit(startup)
@@ -70,8 +63,7 @@ class TestTCTI(TSS2_EsapiTest):
         self.assertEqual(resp, b"\x80\x01\x00\x00\x00\n\x00\x00\x01\x00")
 
     def test_finalize(self):
-        tcti = TCTI(self.tcti._ctx)
-        tcti.finalize()
+        self.tcti.finalize()
 
     def test_cancel(self):
         if getattr(self.tcti, "name", "") == "swtpm":
@@ -100,11 +92,6 @@ class TestTCTI(TSS2_EsapiTest):
             self.skipTest(f"make_sticky not supported by {tcti_name}")
 
         self.tcti.make_sticky(0, 0)
-
-        tcti._v2 = None
-        with self.assertRaises(RuntimeError) as e:
-            self.tcti.make_sticky(0, 0)
-        self.assertEqual(str(e.exception), "unsupported by TCTI API version")
 
     def test_tctildr(self):
         self.assertIsInstance(self.tcti.name, str)
@@ -173,10 +160,6 @@ class TestTCTI(TSS2_EsapiTest):
         t._error = RuntimeError("Bills Error")
         with self.assertRaises(RuntimeError, msg="Bills Error"):
             t.make_sticky(5, True)
-
-        t._v2 = None
-        with self.assertRaises(TSS2_Exception):
-            t.make_sticky(0, 0)
 
     def test_custom_pytcti_version(self):
         t = MyTCTI(None)

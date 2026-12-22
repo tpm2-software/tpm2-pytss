@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2
 
+import ctypes
 import io
 from dataclasses import dataclass, fields
 from typing import (
@@ -92,25 +93,25 @@ TPM2_HEADER_SIZE = 10
 class UINT16(int, TPM_INT_MU):
     """Represents an unsigned 16-bit integer."""
 
-    pass
+    _ctype_ = ctypes.c_uint16
 
 
 class UINT32(int, TPM_INT_MU):
     """Represents an unsigned 32-bit integer."""
 
-    pass
+    _ctype_ = ctypes.c_uint32
 
 
 class INT32(int, TPM_INT_MU):
     """Represents a signed 32-bit integer."""
 
-    pass
+    _ctype_ = ctypes.c_int32
 
 
 class UINT64(int, TPM_INT_MU):
     """Represents a 64-bit integer."""
 
-    pass
+    _ctype_ = ctypes.c_uint64
 
 
 TPM2B_TYPES_ALIAS = Union[
@@ -167,7 +168,7 @@ class TPM_ENCRYPTED_PARAMETER(Generic[T]):
     def __eq__(self, other: object) -> bool:
         if isinstance(other, bytes):
             return other == self._value
-        elif hasattr(other, "__bytes__"):
+        if hasattr(other, "__bytes__"):
             return bytes(other) == self._value
         return False
 
@@ -2379,22 +2380,21 @@ def _set_encrypted_parameter(
 ) -> Sequence[type[TPM2_TYPES_ALIAS]]:
     if not parameters:
         return parameters
-    args = get_args(parameters[0])
-    encrypted_type: Optional[type[TPM2_TYPES_ALIAS]] = None
-    for arg in args:
-        if get_origin(arg) == TPM_ENCRYPTED_PARAMETER:
-            encrypted_type = arg
+    encrypted_type = next(
+        (
+            arg
+            for arg in get_args(parameters[0])
+            if get_origin(arg) == TPM_ENCRYPTED_PARAMETER
+        ),
+        None,
+    )
     if encrypted_type is None:
         return parameters
-    has_flag = False
-    for session in sessions:
-        if session.attributes & session_flag:
-            has_flag = True
-            break
-    if has_flag:
-        first_param = encrypted_type
-    else:
-        first_param = get_args(encrypted_type)[0]
+    first_param = (
+        encrypted_type
+        if any(session.attributes & session_flag for session in sessions)
+        else get_args(encrypted_type)[0]
+    )
     return (first_param,) + tuple(parameters[1:])
 
 
@@ -2415,7 +2415,7 @@ def read_command(fp) -> tpm2_command:
     command = tpm2_command.lookup_command_class(cc)
     num_handles = command.num_handles()
     handles = []
-    for _ in range(0, num_handles):
+    for _ in range(num_handles):
         handle_data = subfp.read(4)
         handle, _ = TPM2_HANDLE.unmarshal(handle_data)
         handles.append(handle)
@@ -2426,13 +2426,12 @@ def read_command(fp) -> tpm2_command:
     parameters = _set_encrypted_parameter(parameters, sessions, TPMA_SESSION.DECRYPT)
     parameter_data = subfp.read()
     parameter_values, _ = read_and_unmarshal(parameter_data, *parameters)
-    c = command(
+    return command(
         tag=tag,
         handles=handles,
         parameters=tuple(parameter_values),
         sessions=tuple(sessions),
     )
-    return c
 
 
 def read_response_sessions(fp) -> Sequence[tpm2_response_session]:
@@ -2525,11 +2524,10 @@ def read_response(fp, command_code: TPM2_CC) -> tpm2_response:
         sessions = read_response_sessions(subfp)
     parameters = _set_encrypted_parameter(parameters, sessions, TPMA_SESSION.ENCRYPT)
     parameter_values, _ = read_and_unmarshal(parameter_data, *parameters)
-    r = tpm2_response(
+    return tpm2_response(
         tag=tag,
         response_code=response_code,
         handle=handle,
         parameters=tuple(parameter_values),
         sessions=tuple(sessions),
     )
-    return r

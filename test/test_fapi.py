@@ -13,8 +13,6 @@ from cryptography.hazmat.primitives.asymmetric.padding import PSS
 
 from tpm2_pytss import *
 
-from tpm2_pytss.internal.utils import is_bug_fixed
-
 from .TSS2_BaseTest import TpmSimulator
 from tpm2_pytss.TSS2_Exception import TSS2_Exception
 
@@ -302,9 +300,6 @@ class Common:
 
     # TODO test encrypt with RSA profile. Needs to be provisioned separately.
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2"), reason="tpm2-tss bug, see #2028"
-    )
     def test_import_key_double_ok(self, cryptography_key):
         key, key_public_pem = cryptography_key
         key_path = f"/ext/key_{random_uid()}"
@@ -316,9 +311,6 @@ class Common:
         )
         assert imported is False
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2"), reason="tpm2-tss bug, see #2028"
-    )
     def test_import_key_double_fail(self, cryptography_key):
         key, key_public_pem = cryptography_key
         key_path = f"/ext/key_{random_uid()}"
@@ -328,9 +320,6 @@ class Common:
         with pytest.raises(TSS2_Exception):
             self.fapi.import_object(path=key_path, import_data=key_public_pem)
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2"), reason="tpm2-tss bug, see #2028"
-    )
     def test_import_policy_double_ok(self):
         policy = """
 {
@@ -347,9 +336,6 @@ class Common:
         )
         assert imported is False
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2"), reason="tpm2-tss bug, see #2028"
-    )
     def test_import_policy_double_fail(self):
         policy = """
 {
@@ -613,10 +599,6 @@ class Common:
         self.fapi.set_auth_callback(callback=None)
         self.fapi.sign(key_path, b"\x22" * 32)
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2", backports=["2.4.7", "3.0.5", "3.1.1"]),
-        reason="tpm2-tss bug, see #2084",
-    )
     def test_write_authorize_nv(self, esys):
         # write CommandCode policy for sign key into nv index
         nv_path = f"/nv/Owner/nv_policy_{random_uid()}"
@@ -660,10 +642,6 @@ class Common:
         with pytest.raises(TSS2_Exception):
             self.fapi.quote(path=key_path, pcrs=[7, 9])
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2", backports=["2.4.7", "3.0.5", "3.1.1"]),
-        reason="tpm2-tss bug, see #2084",
-    )
     def test_authorize_policy(self, sign_key):
         # create policy Authorize, which is satisfied via a signature by sign_key
         policy_authorize_path = f"/policy/policy_{random_uid()}"
@@ -725,9 +703,6 @@ class Common:
         with pytest.raises(TSS2_Exception):
             self.fapi.quote(path=key_path, pcrs=[7, 9])
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2"), reason="tpm2-tss bug, see #2080"
-    )
     def test_policy_signed(self, cryptography_key):
         # create external signing key used by the signing authority external to the TPM
         sign_key, sign_key_public_pem = cryptography_key
@@ -893,9 +868,6 @@ class Common:
         assert nv_data == b"Hello World"
 
         # test without a callback set
-        if not is_bug_fixed(fixed_in="3.1", backports=["2.4.3", "3.0.1", "3.1.0"]):
-            # skip tests as theirs a bug
-            return
 
         self.fapi.set_branch_callback(callback=None)
         with pytest.raises(TSS2_Exception):
@@ -904,10 +876,6 @@ class Common:
         # clean up
         self.fapi.delete(path=nv_path)
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2", backports=["2.4.7", "3.0.5", "3.1.1"]),
-        reason="tpm2-tss bug, see #2089",
-    )
     def test_policy_action(self):
         # create policy Action, which is satisfied via the callback
         policy = f"""
@@ -1090,10 +1058,6 @@ class TestFapiRSA(Common):
         assert tpm_2b_private.size == 0xDE
         assert policy == ""
 
-    @pytest.mark.skipif(
-        not is_bug_fixed(fixed_in="3.2", backports=["2.4.7", "3.0.5", "3.1.1"]),
-        reason="tpm2-tss bug, see #2092",
-    )
     def test_encrypt_decrypt(self, decrypt_key):
         plaintext = b"Hello World!"
         ciphertext = self.fapi.encrypt(decrypt_key, plaintext)

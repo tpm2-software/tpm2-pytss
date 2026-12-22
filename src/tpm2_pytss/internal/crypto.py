@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.ciphers import modes, Cipher, CipherAlgorith
 import cryptography.hazmat.decrepit.ciphers.modes as decrepit_modes
 from cryptography.hazmat.backends import default_backend
 from cryptography.exceptions import UnsupportedAlgorithm, InvalidSignature
-from typing import Tuple, Type, Any
+from typing import Tuple, Type
 import secrets
 import inspect
 
@@ -103,42 +103,35 @@ def _int_to_buffer(i, b):
 
 def key_from_encoding(data, password=None):
     try:
-        cert = load_pem_x509_certificate(data, backend=default_backend())
-        key = cert.public_key()
-        return key
+        return load_pem_x509_certificate(data, backend=default_backend()).public_key()
     except ValueError:
         pass
     try:
-        key = load_pem_public_key(data, backend=default_backend())
-        return key
+        return load_pem_public_key(data, backend=default_backend())
     except ValueError:
         pass
     try:
-        pkey = load_pem_private_key(data, password=password, backend=default_backend())
-        key = pkey.public_key()
-        return key
+        return load_pem_private_key(
+            data, password=password, backend=default_backend()
+        ).public_key()
     except ValueError:
         pass
     try:
-        key = load_ssh_public_key(data, backend=default_backend())
-        return key
+        return load_ssh_public_key(data, backend=default_backend())
     except (ValueError, UnsupportedAlgorithm):
         pass
     try:
-        cert = load_der_x509_certificate(data, backend=default_backend())
-        key = cert.public_key()
-        return key
+        return load_der_x509_certificate(data, backend=default_backend()).public_key()
     except ValueError:
         pass
     try:
-        key = load_der_public_key(data, backend=default_backend())
-        return key
+        return load_der_public_key(data, backend=default_backend())
     except ValueError:
         pass
     try:
-        pkey = load_der_private_key(data, password=password, backend=default_backend())
-        key = pkey.public_key()
-        return key
+        return load_der_private_key(
+            data, password=password, backend=default_backend()
+        ).public_key()
     except ValueError:
         pass
 
@@ -170,18 +163,15 @@ def _public_from_encoding(data, obj, password=None):
 
 def private_key_from_encoding(data, password=None):
     try:
-        key = load_pem_private_key(data, password=password, backend=default_backend())
-        return key
+        return load_pem_private_key(data, password=password, backend=default_backend())
     except ValueError:
         pass
     try:
-        key = load_ssh_private_key(data, password=password, backend=default_backend())
-        return key
+        return load_ssh_private_key(data, password=password, backend=default_backend())
     except ValueError:
         pass
     try:
-        key = load_der_private_key(data, password=password, backend=default_backend())
-        return key
+        return load_der_private_key(data, password=password, backend=default_backend())
     except ValueError:
         pass
 
@@ -202,7 +192,6 @@ def _private_from_encoding(data, obj, password=None):
 
 
 def public_to_key(obj):
-    key = None
     if obj.type == TPM2_ALG.RSA:
         b = obj.unique.rsa.buffer
         n = int.from_bytes(b, byteorder="big")
@@ -210,74 +199,34 @@ def public_to_key(obj):
         if e == 0:
             e = 65537
         nums = rsa.RSAPublicNumbers(e, n)
-        key = nums.public_key(backend=default_backend())
-    elif obj.type == TPM2_ALG.ECC:
+        return nums.public_key(backend=default_backend())
+    if obj.type == TPM2_ALG.ECC:
         curve = _get_curve(obj.parameters.eccDetail.curveID)
         if curve is None:
             raise ValueError(f"unsupported curve: {obj.parameters.eccDetail.curveID}")
         x = int.from_bytes(obj.unique.ecc.x, byteorder="big")
         y = int.from_bytes(obj.unique.ecc.y, byteorder="big")
         nums = ec.EllipticCurvePublicNumbers(x, y, curve())
-        key = nums.public_key(backend=default_backend())
-    else:
-        raise ValueError(f"unsupported key type: {obj.type}")
-
-    return key
+        return nums.public_key(backend=default_backend())
+    raise ValueError(f"unsupported key type: {obj.type}")
 
 
-class _MyRSAPrivateNumbers:
-    def __init__(self, p: int, n: int, e: int, pubnums: rsa.RSAPublicNumbers):
-
-        q = n // p
-
-        d = _MyRSAPrivateNumbers._generate_d(p, q, e, n)
-
-        dmp1 = rsa.rsa_crt_dmp1(d, p)
-        dmq1 = rsa.rsa_crt_dmq1(d, q)
-        iqmp = rsa.rsa_crt_iqmp(p, q)
-
-        self._private_numbers = rsa.RSAPrivateNumbers(
-            p, q, d, dmp1, dmq1, iqmp, pubnums
-        )
-
-    def private_key(self, *args: Any, **kwargs: Any) -> rsa.RSAPrivateKey:
-        return self._private_numbers.private_key(*args, **kwargs)
-
-    @staticmethod
-    def _xgcd(a: int, b: int) -> Tuple[int, int, int]:
-        """return (g, x, y) such that a*x + b*y = g = gcd(a, b)"""
-        x0, x1, y0, y1 = 0, 1, 1, 0
-        while a != 0:
-            (q, a), b = divmod(b, a), a
-            y0, y1 = y1, y0 - q * y1
-            x0, x1 = x1, x0 - q * x1
-        return b, x0, y0
-
-    #
-    # The _modinv and _xgcd routines come from the link below. Minor modifications to add an underscore to the names as well
-    # as to check the version of Python and use pow() for modular inverse (since 3.8).
-    # were made. They are licensed under https://creativecommons.org/licenses/by-sa/3.0/
-    # - https://en.wikibooks.org/wiki/Algorithm_Implementation/Mathematics/Extended_Euclidean_algorithm#Iterative_algorithm_3
-    #
-    @staticmethod
-    def _modinv(a, m):
-        return pow(a, -1, m)
-
-    @staticmethod
-    def _generate_d(p, q, e, n):
-
-        # P most always be larger so we don't go negative
-        if p < q:
-            p, q = q, p
-
-        phi = (p - 1) * (q - 1)
-        d = _MyRSAPrivateNumbers._modinv(e, phi)
-
-        return d
+def _rsa_private_key(p, n, e):
+    q = n // p
+    d = pow(e, -1, (p - 1) * (q - 1))
+    numbers = rsa.RSAPrivateNumbers(
+        p,
+        q,
+        d,
+        rsa.rsa_crt_dmp1(d, p),
+        rsa.rsa_crt_dmq1(d, q),
+        rsa.rsa_crt_iqmp(p, q),
+        rsa.RSAPublicNumbers(e, n),
+    )
+    return numbers.private_key(backend=default_backend())
 
 
 def private_to_key(private: "types.TPMT_SENSITIVE", public: "types.TPMT_PUBLIC"):
-    key = None
     if private.sensitiveType == TPM2_ALG.RSA:
 
         p = int.from_bytes(bytes(private.sensitive.rsa), byteorder="big")
@@ -288,10 +237,8 @@ def private_to_key(private: "types.TPMT_SENSITIVE", public: "types.TPMT_PUBLIC")
             else 65537
         )
 
-        key = _MyRSAPrivateNumbers(p, n, e, rsa.RSAPublicNumbers(e, n)).private_key(
-            backend=default_backend()
-        )
-    elif private.sensitiveType == TPM2_ALG.ECC:
+        return _rsa_private_key(p, n, e)
+    if private.sensitiveType == TPM2_ALG.ECC:
 
         curve = _get_curve(public.parameters.eccDetail.curveID)
         if curve is None:
@@ -303,13 +250,10 @@ def private_to_key(private: "types.TPMT_SENSITIVE", public: "types.TPMT_PUBLIC")
         x = int.from_bytes(bytes(public.unique.ecc.x), byteorder="big")
         y = int.from_bytes(bytes(public.unique.ecc.y), byteorder="big")
 
-        key = ec.EllipticCurvePrivateNumbers(
+        return ec.EllipticCurvePrivateNumbers(
             p, ec.EllipticCurvePublicNumbers(x, y, curve())
         ).private_key(backend=default_backend())
-    else:
-        raise ValueError(f"unsupported key type: {private.sensitiveType}")
-
-    return key
+    raise ValueError(f"unsupported key type: {private.sensitiveType}")
 
 
 def _public_to_pem(obj, encoding="pem"):
@@ -317,12 +261,11 @@ def _public_to_pem(obj, encoding="pem"):
     key = public_to_key(obj)
     if encoding == "pem":
         return key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
-    elif encoding == "der":
+    if encoding == "der":
         return key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-    elif encoding == "ssh":
+    if encoding == "ssh":
         return key.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH)
-    else:
-        raise ValueError(f"unsupported encoding: {encoding}")
+    raise ValueError(f"unsupported encoding: {encoding}")
 
 
 def _getname(obj):
@@ -334,8 +277,7 @@ def _getname(obj):
     d.update(mb)
     b = d.finalize()
     db = obj.nameAlg.to_bytes(length=2, byteorder="big")
-    name = db + b
-    return name
+    return db + b
 
 
 def _kdfa(hashAlg, key, label, contextU, contextV, bits):
@@ -552,10 +494,9 @@ def _generate_seed(public: "types.TPMT_PUBLIC", label: bytes) -> Tuple[bytes, by
     key = public_to_key(public)
     if public.type == TPM2_ALG.RSA:
         return _generate_rsa_seed(key, public.nameAlg, label)
-    elif public.type == TPM2_ALG.ECC:
+    if public.type == TPM2_ALG.ECC:
         return _generate_ecc_seed(key, public.nameAlg, label)
-    else:
-        raise ValueError(f"unsupported seed algorithm {public.type}")
+    raise ValueError(f"unsupported seed algorithm {public.type}")
 
 
 def __rsa_secret_to_seed(key, hashAlg: int, label: bytes, outsymseed: bytes):
@@ -610,10 +551,9 @@ def _secret_to_seed(
     key = private_to_key(private, public)
     if isinstance(key, rsa.RSAPrivateKey):
         return __rsa_secret_to_seed(key, public.nameAlg, label, outsymseed)
-    elif isinstance(key, ec.EllipticCurvePrivateKey):
+    if isinstance(key, ec.EllipticCurvePrivateKey):
         return __ecc_secret_to_seed(key, public.nameAlg, label, outsymseed)
-    else:
-        raise ValueError(f"unsupported seed algorithm {public.type}")
+    raise ValueError(f"unsupported seed algorithm {public.type}")
 
 
 def _hmac(
@@ -645,8 +585,7 @@ def _encrypt(
     iv = (ci.block_size >> 3) * b"\x00"
     ciph = Cipher(ci, mode(iv), backend=default_backend())
     encr = ciph.encryptor()
-    encdata = encr.update(data) + encr.finalize()
-    return encdata
+    return encr.update(data) + encr.finalize()
 
 
 def _decrypt(
@@ -656,8 +595,7 @@ def _decrypt(
     iv = (ci.block_size >> 3) * b"\x00"
     ciph = Cipher(ci, mode(iv), backend=default_backend())
     decr = ciph.decryptor()
-    plaintextdata = decr.update(data) + decr.finalize()
-    return plaintextdata
+    return decr.update(data) + decr.finalize()
 
 
 def _rsa_decrypt_padding_to_scheme(

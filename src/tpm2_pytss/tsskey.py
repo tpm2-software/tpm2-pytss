@@ -2,9 +2,8 @@
 
 import warnings
 import base64
-from ._libtpm2_pytss import lib
 from .types import *
-from .constants import TPM2_ECC, TPM2_CAP, ESYS_TR
+from .constants import TPM2_ECC, TPM2_CAP, TPM2_MAX, TPM2_RH, ESYS_TR
 from cryptography.hazmat import asn1
 from cryptography.x509 import ObjectIdentifier
 from typing import Annotated
@@ -153,7 +152,7 @@ class TSSPrivKey(object):
         public: bytes
         private: bytes
 
-    def __init__(self, private, public, empty_auth=True, parent=lib.TPM2_RH_OWNER):
+    def __init__(self, private, public, empty_auth=True, parent=TPM2_RH.OWNER):
         """Initialize TSSPrivKey using raw values.
 
         Args:
@@ -217,7 +216,7 @@ class TSSPrivKey(object):
         more = True
         al = list()
         while more:
-            more, data = ectx.get_capability(TPM2_CAP.ALGS, 0, lib.TPM2_MAX_CAP_ALGS)
+            more, data = ectx.get_capability(TPM2_CAP.ALGS, 0, TPM2_MAX.CAP_ALGS)
             algs = data.data.algorithms
             for i in range(0, algs.count):
                 al.append(algs.algProperties[i].alg)
@@ -229,7 +228,7 @@ class TSSPrivKey(object):
 
     @staticmethod
     def _getparent(ectx, keytype, parent):
-        if parent == lib.TPM2_RH_OWNER:
+        if parent == TPM2_RH.OWNER:
             template = TSSPrivKey._getparenttemplate(ectx)
         else:
             return ectx.tr_from_tpmpublic(parent)
@@ -267,7 +266,7 @@ class TSSPrivKey(object):
         return handle
 
     @classmethod
-    def create(cls, ectx, template, parent=lib.TPM2_RH_OWNER, password=None):
+    def create(cls, ectx, template, parent=TPM2_RH.OWNER, password=None):
         """Create a TssPrivKey using a template.
 
         Note:
@@ -300,7 +299,7 @@ class TSSPrivKey(object):
 
     @classmethod
     def create_rsa(
-        cls, ectx, keyBits=2048, exponent=0, parent=lib.TPM2_RH_OWNER, password=None
+        cls, ectx, keyBits=2048, exponent=0, parent=TPM2_RH.OWNER, password=None
     ):
         """Create a RSA TssPrivKey using a standard RSA key template.
 
@@ -321,7 +320,7 @@ class TSSPrivKey(object):
 
     @classmethod
     def create_ecc(
-        cls, ectx, curveID=TPM2_ECC.NIST_P256, parent=lib.TPM2_RH_OWNER, password=None
+        cls, ectx, curveID=TPM2_ECC.NIST_P256, parent=TPM2_RH.OWNER, password=None
     ):
         """Create an ECC TssPrivKey using a standard ECC key template.
 
@@ -386,8 +385,4 @@ class TSSPrivKey(object):
             Returns a TSSPrivKey instance.
         """
         der = _tssprivkey_pem_unarmor(data)
-        return cls.from_der(der)
-        pem_type, _, der = pem.unarmor(data)
-        if pem_type != "TSS2 PRIVATE KEY":
-            raise TypeError("unsupported PEM type")
         return cls.from_der(der)
