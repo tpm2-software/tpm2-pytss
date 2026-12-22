@@ -11,6 +11,7 @@ from .TCTILdr import TCTILdr
 from .TSS2_Exception import TSS2_Exception
 
 import struct
+from functools import wraps
 from typing import List, Optional, Tuple, Union
 
 _DEFAULT_LOAD_BLOB_SELECTOR = FAPI_ESYSBLOB.CONTEXTLOAD
@@ -63,6 +64,16 @@ def _check_handle_type(handle, varname, expected=None):
 def _check_session_types(session1, session2, session3):
     for index, session in enumerate((session1, session2, session3), 1):
         _check_handle_type(session, f"session{index}")
+
+
+def _requires_open(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if self.closed:
+            raise ValueError("ESAPI context is closed")
+        return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class ESAPI:
@@ -118,8 +129,7 @@ class ESAPI:
             raise RuntimeError(
                 "the pure Python ESAPI implementation requires an explicit Python TCTI"
             )
-        self._ctx = _ESAPI(transport)
-        self._closed = False
+        self._ctx: Optional[_ESAPI] = _ESAPI(transport)
 
     def _pure_password_command(self, command_code, handle, sessions, parameters=b""):
         password = self._ctx.password_auth(handle, sessions)
@@ -149,6 +159,7 @@ class ESAPI:
             command_code, policy_session, fields=fields, raw=raw
         )
 
+    @_requires_open
     def __enter__(self):
         return self
 
@@ -169,21 +180,25 @@ class ESAPI:
 
         C Function: Esys_Finalize
         """
-        if self._ctx:
+        if self._ctx is not None:
             self._ctx.close()
-        self._ctx = None
+            self._ctx = None
         if self._owns_tcti and self._tcti is not None:
             self._tcti.close()
         self._tcti = None
-        self._closed = True
+
+    @property
+    def closed(self) -> bool:
+        """Whether the ESAPI context has been finalized."""
+        return self._ctx is None
 
     def is_closed(self) -> bool:
-        """Checks if the ESAPI context is finalized.
+        """Compatibility alias for :attr:`closed`.
 
         Returns:
             True is the ESAPI context is finalized else False.
         """
-        return self._closed
+        return self.closed
 
     def get_tcti(self) -> Optional[TCTI]:
         """Return the used TCTI context.
@@ -203,6 +218,7 @@ class ESAPI:
         """Same as get_tcti()"""
         return self.get_tcti()
 
+    @_requires_open
     def tr_from_tpmpublic(
         self,
         handle: TPM2_HANDLE,
@@ -249,6 +265,7 @@ class ESAPI:
 
         _unsupported("tr_from_tpmpublic")
 
+    @_requires_open
     def tr_close(self, esys_handle: ESYS_TR) -> None:
         """Close an ESYS_TR without removing it from the TPM.
 
@@ -269,6 +286,7 @@ class ESAPI:
         _check_handle_type(esys_handle, "esys_handle")
         self._ctx.close_resource(esys_handle)
 
+    @_requires_open
     def tr_set_auth(
         self, esys_handle: ESYS_TR, auth_value: Union[TPM2B_AUTH, bytes, str, None]
     ) -> None:
@@ -302,6 +320,7 @@ class ESAPI:
         _get_value(auth_value, TPM2B_AUTH, "auth_value")
         self._ctx.set_auth(esys_handle, auth_value)
 
+    @_requires_open
     def tr_get_name(self, handle: ESYS_TR) -> TPM2B_NAME:
         """Retrieve the TPM public name of an Esys_TR object.
 
@@ -324,6 +343,7 @@ class ESAPI:
 
         return TPM2B_NAME(self._ctx.get_name(handle))
 
+    @_requires_open
     def startup(self, startup_type: TPM2_SU) -> None:
         """Invoke the TPM2_Startup command.
 
@@ -347,6 +367,7 @@ class ESAPI:
 
         self._ctx.startup(startup_type)
 
+    @_requires_open
     def shutdown(
         self,
         shutdown_type: TPM2_SU = TPM2_SU.STATE,
@@ -386,6 +407,7 @@ class ESAPI:
 
         _unsupported("shutdown")
 
+    @_requires_open
     def self_test(
         self,
         full_test: bool,
@@ -425,6 +447,7 @@ class ESAPI:
 
         _unsupported("self_test")
 
+    @_requires_open
     def incremental_self_test(
         self,
         to_test: TPML_ALG,
@@ -466,6 +489,7 @@ class ESAPI:
 
         _unsupported("incremental_self_test")
 
+    @_requires_open
     def get_test_result(
         self,
         session1: ESYS_TR = ESYS_TR.NONE,
@@ -502,6 +526,7 @@ class ESAPI:
 
         _unsupported("get_test_result")
 
+    @_requires_open
     def start_auth_session(
         self,
         tpm_key: ESYS_TR,
@@ -580,6 +605,7 @@ class ESAPI:
 
         _unsupported("start_auth_session")
 
+    @_requires_open
     def trsess_set_attributes(
         self, session: ESYS_TR, attributes: Union[TPMA_SESSION, int], mask: int = 0xFF
     ) -> None:
@@ -613,6 +639,7 @@ class ESAPI:
         if not self._ctx.set_session_attributes(session, attributes, mask):
             raise TSS2_Exception(TSS2_RC.ESYS_RC_BAD_TR)
 
+    @_requires_open
     def trsess_get_attributes(self, session: ESYS_TR) -> TPMA_SESSION:
         """Get session attributes.
 
@@ -637,6 +664,7 @@ class ESAPI:
         _require_result(attributes, "trsess_get_attributes")
         return TPMA_SESSION(attributes)
 
+    @_requires_open
     def trsess_get_nonce_tpm(self, session: ESYS_TR) -> TPM2B_NONCE:
         """Retrieve the TPM nonce of an Esys_TR session object.
 
@@ -660,6 +688,7 @@ class ESAPI:
 
         return self._ctx.get_session_nonce(session)
 
+    @_requires_open
     def tr_get_tpm_handle(self, esys_handle: ESYS_TR) -> TPM2_HANDLE:
         """Retrieves the associated TPM2_HANDLE from an ESYS_TR object.
          Retrieves the TPM2_HANDLE for an associated ESYS_TR object for use with the
@@ -687,6 +716,7 @@ class ESAPI:
             return TPM2_HANDLE(python_handle)
         raise TSS2_Exception(TSS2_RC.ESYS_RC_BAD_TR)
 
+    @_requires_open
     def policy_restart(
         self,
         session_handle: ESYS_TR,
@@ -727,6 +757,7 @@ class ESAPI:
 
         _unsupported("policy_restart")
 
+    @_requires_open
     def create(
         self,
         parent_handle: ESYS_TR,
@@ -807,6 +838,7 @@ class ESAPI:
             TPMT_TK_CREATION(ticket),
         )
 
+    @_requires_open
     def load(
         self,
         parent_handle: ESYS_TR,
@@ -862,6 +894,7 @@ class ESAPI:
         _require_result(resource, "load")
         return ESYS_TR(resource.esys_handle, ectx=self)
 
+    @_requires_open
     def load_external(
         self,
         in_public: TPM2B_PUBLIC,
@@ -920,6 +953,7 @@ class ESAPI:
 
         _unsupported("load_external")
 
+    @_requires_open
     def read_public(
         self,
         object_handle: ESYS_TR,
@@ -968,6 +1002,7 @@ class ESAPI:
 
         _unsupported("read_public")
 
+    @_requires_open
     def activate_credential(
         self,
         activate_handle: ESYS_TR,
@@ -1033,6 +1068,7 @@ class ESAPI:
         _require_result(result, "activate_credential")
         return TPM2B_DIGEST(result[0])
 
+    @_requires_open
     def make_credential(
         self,
         handle: ESYS_TR,
@@ -1091,6 +1127,7 @@ class ESAPI:
 
         _unsupported("make_credential")
 
+    @_requires_open
     def unseal(
         self,
         item_handle: ESYS_TR,
@@ -1133,6 +1170,7 @@ class ESAPI:
         _require_result(result, "unseal")
         return TPM2B_SENSITIVE_DATA(result[0])
 
+    @_requires_open
     def object_change_auth(
         self,
         object_handle: ESYS_TR,
@@ -1184,6 +1222,7 @@ class ESAPI:
         _require_result(result, "object_change_auth")
         return TPM2B_PRIVATE(result[0])
 
+    @_requires_open
     def create_loaded(
         self,
         parent_handle: ESYS_TR,
@@ -1254,6 +1293,7 @@ class ESAPI:
             TPM2B_PUBLIC(public),
         )
 
+    @_requires_open
     def duplicate(
         self,
         object_handle: ESYS_TR,
@@ -1333,6 +1373,7 @@ class ESAPI:
 
         _unsupported("duplicate")
 
+    @_requires_open
     def rewrap(
         self,
         old_parent: ESYS_TR,
@@ -1404,6 +1445,7 @@ class ESAPI:
             TPM2B_ENCRYPTED_SECRET(result[1]),
         )
 
+    @_requires_open
     def import_(
         self,
         parent_handle: ESYS_TR,
@@ -1481,6 +1523,7 @@ class ESAPI:
         _require_result(result, "import_")
         return TPM2B_PRIVATE(result[0])
 
+    @_requires_open
     def rsa_encrypt(
         self,
         key_handle: ESYS_TR,
@@ -1540,6 +1583,7 @@ class ESAPI:
 
         _unsupported("rsa_encrypt")
 
+    @_requires_open
     def rsa_decrypt(
         self,
         key_handle: ESYS_TR,
@@ -1601,6 +1645,7 @@ class ESAPI:
         _require_result(result, "rsa_decrypt")
         return TPM2B_PUBLIC_KEY_RSA(result[0])
 
+    @_requires_open
     def ecdh_key_gen(
         self,
         key_handle: ESYS_TR,
@@ -1646,6 +1691,7 @@ class ESAPI:
 
         _unsupported("ecdh_key_gen")
 
+    @_requires_open
     def ecdh_zgen(
         self,
         key_handle: ESYS_TR,
@@ -1693,6 +1739,7 @@ class ESAPI:
         _require_result(result, "ecdh_zgen")
         return TPM2B_ECC_POINT(result[0])
 
+    @_requires_open
     def ecc_parameters(
         self,
         curve_id: TPM2_ECC_CURVE,
@@ -1734,6 +1781,7 @@ class ESAPI:
 
         _unsupported("ecc_parameters")
 
+    @_requires_open
     def zgen_2_phase(
         self,
         key_a: ESYS_TR,
@@ -1809,6 +1857,7 @@ class ESAPI:
             TPM2B_ECC_POINT(result[1]),
         )
 
+    @_requires_open
     def encrypt_decrypt(
         self,
         key_handle: ESYS_TR,
@@ -1881,6 +1930,7 @@ class ESAPI:
             TPM2B_IV(result[1]),
         )
 
+    @_requires_open
     def encrypt_decrypt_2(
         self,
         key_handle: ESYS_TR,
@@ -1953,6 +2003,7 @@ class ESAPI:
             TPM2B_IV(result[1]),
         )
 
+    @_requires_open
     def hash(
         self,
         data: Union[TPM2B_MAX_BUFFER, bytes, str],
@@ -2008,6 +2059,7 @@ class ESAPI:
 
         _unsupported("hash")
 
+    @_requires_open
     def hmac(
         self,
         handle: ESYS_TR,
@@ -2057,6 +2109,7 @@ class ESAPI:
         _require_result(result, "hmac")
         return TPM2B_DIGEST(result[0])
 
+    @_requires_open
     def mac(
         self,
         handle: ESYS_TR,
@@ -2112,6 +2165,7 @@ class ESAPI:
         _require_result(result, "mac")
         return TPM2B_DIGEST(result[0])
 
+    @_requires_open
     def get_random(
         self,
         bytes_requested: int,
@@ -2161,6 +2215,7 @@ class ESAPI:
 
         _unsupported("get_random")
 
+    @_requires_open
     def stir_random(
         self,
         in_data: Union[TPM2B_SENSITIVE_DATA, bytes, str],
@@ -2199,6 +2254,7 @@ class ESAPI:
 
         _unsupported("stir_random")
 
+    @_requires_open
     def hmac_start(
         self,
         handle: ESYS_TR,
@@ -2253,6 +2309,7 @@ class ESAPI:
         _require_result(result, "hmac_start")
         return ESYS_TR(result, ectx=self)
 
+    @_requires_open
     def mac_start(
         self,
         handle: ESYS_TR,
@@ -2313,6 +2370,7 @@ class ESAPI:
         _require_result(result, "mac_start")
         return ESYS_TR(result, ectx=self)
 
+    @_requires_open
     def hash_sequence_start(
         self,
         auth: Union[TPM2B_AUTH, bytes, str],
@@ -2362,6 +2420,7 @@ class ESAPI:
 
         _unsupported("hash_sequence_start")
 
+    @_requires_open
     def sequence_update(
         self,
         sequence_handle: ESYS_TR,
@@ -2408,6 +2467,7 @@ class ESAPI:
 
         _unsupported("sequence_update")
 
+    @_requires_open
     def sequence_complete(
         self,
         sequence_handle: ESYS_TR,
@@ -2468,6 +2528,7 @@ class ESAPI:
             TPMT_TK_HASHCHECK(result[1]),
         )
 
+    @_requires_open
     def event_sequence_complete(
         self,
         pcr_handle: ESYS_TR,
@@ -2527,6 +2588,7 @@ class ESAPI:
         _require_result(result, "event_sequence_complete")
         return TPML_DIGEST_VALUES(result[0])
 
+    @_requires_open
     def certify(
         self,
         object_handle: ESYS_TR,
@@ -2592,6 +2654,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[1]),
         )
 
+    @_requires_open
     def certify_creation(
         self,
         sign_handle: ESYS_TR,
@@ -2668,6 +2731,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[1]),
         )
 
+    @_requires_open
     def quote(
         self,
         sign_handle: ESYS_TR,
@@ -2735,6 +2799,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[1]),
         )
 
+    @_requires_open
     def get_session_audit_digest(
         self,
         sign_handle: ESYS_TR,
@@ -2815,6 +2880,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[1]),
         )
 
+    @_requires_open
     def get_command_audit_digest(
         self,
         sign_handle: ESYS_TR,
@@ -2888,6 +2954,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[1]),
         )
 
+    @_requires_open
     def get_time(
         self,
         sign_handle: ESYS_TR,
@@ -2961,6 +3028,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[1]),
         )
 
+    @_requires_open
     def certify_x509(
         self,
         object_handle: ESYS_TR,
@@ -3028,6 +3096,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[2]),
         )
 
+    @_requires_open
     def commit(
         self,
         sign_handle: ESYS_TR,
@@ -3087,6 +3156,7 @@ class ESAPI:
             result[3],
         )
 
+    @_requires_open
     def ec_ephemeral(
         self,
         curve_id: TPM2_ECC_CURVE,
@@ -3129,6 +3199,7 @@ class ESAPI:
 
         _unsupported("ec_ephemeral")
 
+    @_requires_open
     def verify_signature(
         self,
         key_handle: ESYS_TR,
@@ -3179,6 +3250,7 @@ class ESAPI:
 
         _unsupported("verify_signature")
 
+    @_requires_open
     def sign(
         self,
         key_handle: ESYS_TR,
@@ -3242,6 +3314,7 @@ class ESAPI:
         _require_result(result, "sign")
         return TPMT_SIGNATURE(result[0])
 
+    @_requires_open
     def set_command_code_audit_status(
         self,
         audit_alg: TPM2_ALG,
@@ -3302,6 +3375,7 @@ class ESAPI:
         _require_result(result, "set_command_code_audit_status")
         return
 
+    @_requires_open
     def pcr_extend(
         self,
         pcr_handle: ESYS_TR,
@@ -3347,6 +3421,7 @@ class ESAPI:
 
         _unsupported("pcr_extend")
 
+    @_requires_open
     def pcr_event(
         self,
         pcr_handle: ESYS_TR,
@@ -3394,6 +3469,7 @@ class ESAPI:
         _require_result(result, "pcr_event")
         return TPML_DIGEST_VALUES(result[0])
 
+    @_requires_open
     def pcr_read(
         self,
         pcr_selection_in: Union[TPML_PCR_SELECTION, str],
@@ -3444,6 +3520,7 @@ class ESAPI:
 
         _unsupported("pcr_read")
 
+    @_requires_open
     def pcr_allocate(
         self,
         pcr_allocation: Union[TPML_PCR_SELECTION, str],
@@ -3493,6 +3570,7 @@ class ESAPI:
         _require_result(result, "pcr_allocate")
         return result
 
+    @_requires_open
     def pcr_set_auth_policy(
         self,
         auth_policy: Union[TPM2B_DIGEST, bytes, str],
@@ -3549,6 +3627,7 @@ class ESAPI:
 
         _unsupported("pcr_set_auth_policy")
 
+    @_requires_open
     def pcr_set_auth_value(
         self,
         pcr_handle: ESYS_TR,
@@ -3595,6 +3674,7 @@ class ESAPI:
 
         _unsupported("pcr_set_auth_value")
 
+    @_requires_open
     def pcr_reset(
         self,
         pcr_handle: ESYS_TR,
@@ -3636,6 +3716,7 @@ class ESAPI:
 
         _unsupported("pcr_reset")
 
+    @_requires_open
     def policy_signed(
         self,
         auth_object: ESYS_TR,
@@ -3720,6 +3801,7 @@ class ESAPI:
 
         _unsupported("policy_signed")
 
+    @_requires_open
     def policy_secret(
         self,
         auth_handle: ESYS_TR,
@@ -3801,6 +3883,7 @@ class ESAPI:
             TPMT_TK_AUTH(result[1]),
         )
 
+    @_requires_open
     def policy_ticket(
         self,
         policy_session: ESYS_TR,
@@ -3868,6 +3951,7 @@ class ESAPI:
 
         _unsupported("policy_ticket")
 
+    @_requires_open
     def policy_or(
         self,
         policy_session: ESYS_TR,
@@ -3915,6 +3999,7 @@ class ESAPI:
 
         _unsupported("policy_or")
 
+    @_requires_open
     def policy_pcr(
         self,
         policy_session: ESYS_TR,
@@ -3974,6 +4059,7 @@ class ESAPI:
 
         _unsupported("policy_pcr")
 
+    @_requires_open
     def policy_locality(
         self,
         policy_session: ESYS_TR,
@@ -4032,6 +4118,7 @@ class ESAPI:
 
         _unsupported("policy_locality")
 
+    @_requires_open
     def policy_nv(
         self,
         auth_handle: ESYS_TR,
@@ -4100,6 +4187,7 @@ class ESAPI:
 
         _unsupported("policy_nv")
 
+    @_requires_open
     def policy_counter_timer(
         self,
         policy_session: ESYS_TR,
@@ -4158,6 +4246,7 @@ class ESAPI:
 
         _unsupported("policy_counter_timer")
 
+    @_requires_open
     def policy_command_code(
         self,
         policy_session: ESYS_TR,
@@ -4203,6 +4292,7 @@ class ESAPI:
 
         _unsupported("policy_command_code")
 
+    @_requires_open
     def policy_physical_presence(
         self,
         policy_session: ESYS_TR,
@@ -4244,6 +4334,7 @@ class ESAPI:
 
         _unsupported("policy_physical_presence")
 
+    @_requires_open
     def policy_cp_hash(
         self,
         policy_session: ESYS_TR,
@@ -4291,6 +4382,7 @@ class ESAPI:
 
         _unsupported("policy_cp_hash")
 
+    @_requires_open
     def policy_name_hash(
         self,
         policy_session: ESYS_TR,
@@ -4337,6 +4429,7 @@ class ESAPI:
 
         _unsupported("policy_name_hash")
 
+    @_requires_open
     def policy_duplication_select(
         self,
         policy_session: ESYS_TR,
@@ -4401,6 +4494,7 @@ class ESAPI:
 
         _unsupported("policy_duplication_select")
 
+    @_requires_open
     def policy_authorize(
         self,
         policy_session: ESYS_TR,
@@ -4465,6 +4559,7 @@ class ESAPI:
 
         _unsupported("policy_authorize")
 
+    @_requires_open
     def policy_auth_value(
         self,
         policy_session: ESYS_TR,
@@ -4505,6 +4600,7 @@ class ESAPI:
 
         _unsupported("policy_auth_value")
 
+    @_requires_open
     def policy_password(
         self,
         policy_session: ESYS_TR,
@@ -4545,6 +4641,7 @@ class ESAPI:
 
         _unsupported("policy_password")
 
+    @_requires_open
     def policy_get_digest(
         self,
         policy_session: ESYS_TR,
@@ -4589,6 +4686,7 @@ class ESAPI:
 
         _unsupported("policy_get_digest")
 
+    @_requires_open
     def policy_nv_written(
         self,
         policy_session: ESYS_TR,
@@ -4639,6 +4737,7 @@ class ESAPI:
 
         _unsupported("policy_nv_written")
 
+    @_requires_open
     def policy_template(
         self,
         policy_session: ESYS_TR,
@@ -4686,6 +4785,7 @@ class ESAPI:
 
         _unsupported("policy_template")
 
+    @_requires_open
     def policy_authorize_nv(
         self,
         nv_index: ESYS_TR,
@@ -4744,6 +4844,7 @@ class ESAPI:
 
         _unsupported("policy_authorize_nv")
 
+    @_requires_open
     def create_primary(
         self,
         in_sensitive: Optional[TPM2B_SENSITIVE_CREATE],
@@ -4833,6 +4934,7 @@ class ESAPI:
             TPMT_TK_CREATION(ticket),
         )
 
+    @_requires_open
     def hierarchy_control(
         self,
         auth_handle: ESYS_TR,
@@ -4900,6 +5002,7 @@ class ESAPI:
 
         _unsupported("hierarchy_control")
 
+    @_requires_open
     def set_primary_policy(
         self,
         auth_handle: ESYS_TR,
@@ -4957,6 +5060,7 @@ class ESAPI:
         _require_result(result, "set_primary_policy")
         return
 
+    @_requires_open
     def change_pps(
         self,
         auth_handle: ESYS_TR = ESYS_TR.PLATFORM,
@@ -4998,6 +5102,7 @@ class ESAPI:
             return
         _unsupported("change_pps")
 
+    @_requires_open
     def change_eps(
         self,
         auth_handle: ESYS_TR = ESYS_TR.PLATFORM,
@@ -5039,6 +5144,7 @@ class ESAPI:
             return
         _unsupported("change_eps")
 
+    @_requires_open
     def clear(
         self,
         auth_handle: ESYS_TR,
@@ -5081,6 +5187,7 @@ class ESAPI:
             return
         _unsupported("clear")
 
+    @_requires_open
     def clear_control(
         self,
         auth: ESYS_TR,
@@ -5128,6 +5235,7 @@ class ESAPI:
             return
         _unsupported("clear_control")
 
+    @_requires_open
     def hierarchy_change_auth(
         self,
         auth_handle: ESYS_TR,
@@ -5194,6 +5302,7 @@ class ESAPI:
 
         _unsupported("hierarchy_change_auth")
 
+    @_requires_open
     def dictionary_attack_lock_reset(
         self,
         lock_handle: ESYS_TR = ESYS_TR.LOCKOUT,
@@ -5233,6 +5342,7 @@ class ESAPI:
             return
         _unsupported("dictionary_attack_lock_reset")
 
+    @_requires_open
     def dictionary_attack_parameters(
         self,
         new_max_tries: int,
@@ -5298,6 +5408,7 @@ class ESAPI:
             return
         _unsupported("dictionary_attack_parameters")
 
+    @_requires_open
     def pp_commands(
         self,
         set_list: TPML_CC,
@@ -5352,6 +5463,7 @@ class ESAPI:
         _require_result(result, "pp_commands")
         return
 
+    @_requires_open
     def set_algorithm_set(
         self,
         algorithm_set: Union[List[int], int],
@@ -5395,6 +5507,7 @@ class ESAPI:
             return
         _unsupported("set_algorithm_set")
 
+    @_requires_open
     def field_upgrade_start(
         self,
         key_handle: ESYS_TR,
@@ -5454,6 +5567,7 @@ class ESAPI:
         _require_result(result, "field_upgrade_start")
         return
 
+    @_requires_open
     def field_upgrade_data(
         self,
         fu_data: Union[TPM2B_MAX_BUFFER, bytes, str],
@@ -5498,6 +5612,7 @@ class ESAPI:
 
         _unsupported("field_upgrade_data")
 
+    @_requires_open
     def firmware_read(
         self,
         sequence_number: int,
@@ -5544,6 +5659,7 @@ class ESAPI:
 
         _unsupported("firmware_read")
 
+    @_requires_open
     def context_save(self, save_handle: ESYS_TR) -> TPMS_CONTEXT:
         """Invoke the TPM2_ContextSave command.
 
@@ -5570,6 +5686,7 @@ class ESAPI:
         _check_handle_type(save_handle, "save_handle")
         return TPMS_CONTEXT(self._ctx.context_save(save_handle))
 
+    @_requires_open
     def context_load(self, context: TPMS_CONTEXT) -> ESYS_TR:
         """Invoke the TPM2_ContextLoad command.
 
@@ -5597,6 +5714,7 @@ class ESAPI:
         result = self._ctx.context_load(context_value)
         return ESYS_TR(result, ectx=self)
 
+    @_requires_open
     def flush_context(self, flush_handle: ESYS_TR) -> None:
         """Invoke the TPM2_FlushContext command.
 
@@ -5621,6 +5739,7 @@ class ESAPI:
             return
         _unsupported("flush_context")
 
+    @_requires_open
     def evict_control(
         self,
         auth: ESYS_TR,
@@ -5672,6 +5791,7 @@ class ESAPI:
         _require_result(result, "evict_control")
         return ESYS_TR(result, ectx=self)
 
+    @_requires_open
     def read_clock(
         self,
         session1: ESYS_TR = ESYS_TR.NONE,
@@ -5707,6 +5827,7 @@ class ESAPI:
 
         _unsupported("read_clock")
 
+    @_requires_open
     def clock_set(
         self,
         new_time: int,
@@ -5753,6 +5874,7 @@ class ESAPI:
             return
         _unsupported("clock_set")
 
+    @_requires_open
     def clock_rate_adjust(
         self,
         rate_adjust: TPM2_CLOCK,
@@ -5799,6 +5921,7 @@ class ESAPI:
             return
         _unsupported("clock_rate_adjust")
 
+    @_requires_open
     def get_capability(
         self,
         capability: TPM2_CAP,
@@ -5865,6 +5988,7 @@ class ESAPI:
 
         _unsupported("get_capability")
 
+    @_requires_open
     def ac_get_capability(
         self,
         ac: ESYS_TR,
@@ -5916,6 +6040,7 @@ class ESAPI:
 
         _unsupported("ac_get_capability")
 
+    @_requires_open
     def ac_send(
         self,
         ac: ESYS_TR,
@@ -5966,6 +6091,7 @@ class ESAPI:
             )
         _unsupported("ac_send")
 
+    @_requires_open
     def policy_ac_send_select(
         self,
         object_name: Union[TPM2B_NAME, bytes, str],
@@ -6029,6 +6155,7 @@ class ESAPI:
 
         _unsupported("policy_ac_send_select")
 
+    @_requires_open
     def test_parms(
         self,
         parameters: TPMT_PUBLIC_PARMS,
@@ -6065,6 +6192,7 @@ class ESAPI:
                 return
         _unsupported("test_parms")
 
+    @_requires_open
     def nv_define_space(
         self,
         auth: Union[TPM2B_AUTH, bytes, str, None],
@@ -6121,6 +6249,7 @@ class ESAPI:
         _require_result(resource, "nv_define_space")
         return ESYS_TR(resource.esys_handle, ectx=self)
 
+    @_requires_open
     def nv_undefine_space(
         self,
         nv_index: ESYS_TR,
@@ -6162,6 +6291,7 @@ class ESAPI:
             return
         _unsupported("nv_undefine_space")
 
+    @_requires_open
     def nv_undefine_space_special(
         self,
         nv_index: ESYS_TR,
@@ -6209,6 +6339,7 @@ class ESAPI:
             return
         _unsupported("nv_undefine_space_special")
 
+    @_requires_open
     def nv_read_public(
         self,
         nv_index: ESYS_TR,
@@ -6254,6 +6385,7 @@ class ESAPI:
                 )
         _unsupported("nv_read_public")
 
+    @_requires_open
     def nv_write(
         self,
         nv_index: ESYS_TR,
@@ -6302,6 +6434,7 @@ class ESAPI:
             return
         _unsupported("nv_write")
 
+    @_requires_open
     def nv_increment(
         self,
         nv_index: ESYS_TR,
@@ -6345,6 +6478,7 @@ class ESAPI:
             return
         _unsupported("nv_increment")
 
+    @_requires_open
     def nv_extend(
         self,
         nv_index: ESYS_TR,
@@ -6391,6 +6525,7 @@ class ESAPI:
             return
         _unsupported("nv_extend")
 
+    @_requires_open
     def nv_set_bits(
         self,
         nv_index: ESYS_TR,
@@ -6441,6 +6576,7 @@ class ESAPI:
             return
         _unsupported("nv_set_bits")
 
+    @_requires_open
     def nv_write_lock(
         self,
         nv_index: ESYS_TR,
@@ -6484,6 +6620,7 @@ class ESAPI:
             return
         _unsupported("nv_write_lock")
 
+    @_requires_open
     def nv_global_write_lock(
         self,
         auth_handle: ESYS_TR = ESYS_TR.OWNER,
@@ -6522,6 +6659,7 @@ class ESAPI:
             return
         _unsupported("nv_global_write_lock")
 
+    @_requires_open
     def nv_read(
         self,
         nv_index: ESYS_TR,
@@ -6582,6 +6720,7 @@ class ESAPI:
         _require_result(python_data, "nv_read")
         return TPM2B_MAX_NV_BUFFER(python_data)
 
+    @_requires_open
     def nv_read_lock(
         self,
         nv_index: ESYS_TR,
@@ -6625,6 +6764,7 @@ class ESAPI:
             return
         _unsupported("nv_read_lock")
 
+    @_requires_open
     def nv_change_auth(
         self,
         nv_index: ESYS_TR,
@@ -6675,6 +6815,7 @@ class ESAPI:
             return
         _unsupported("nv_change_auth")
 
+    @_requires_open
     def nv_certify(
         self,
         sign_handle: ESYS_TR,
@@ -6757,6 +6898,7 @@ class ESAPI:
             TPMT_SIGNATURE(result[1]),
         )
 
+    @_requires_open
     def act_set_timeout(
         self,
         act_handle: ESYS_TR,
@@ -6800,6 +6942,7 @@ class ESAPI:
 
         _unsupported("act_set_timeout")
 
+    @_requires_open
     def vendor_tcg_test(
         self,
         input_data: Union[TPM2B_DATA, bytes, str],
@@ -6843,6 +6986,7 @@ class ESAPI:
 
         _unsupported("vendor_tcg_test")
 
+    @_requires_open
     def load_blob(
         self, data: bytes, type_: int = _DEFAULT_LOAD_BLOB_SELECTOR
     ) -> ESYS_TR:
@@ -6870,6 +7014,7 @@ class ESAPI:
             f"Expected type_ to be FAPI_ESYSBLOB.CONTEXTLOAD or FAPI_ESYSBLOB.DESERIALIZE, got {type_}"
         )
 
+    @_requires_open
     def tr_serialize(self, esys_handle: ESYS_TR) -> bytes:
         """Serialization of an ESYS_TR into a byte buffer.
 
@@ -6902,6 +7047,7 @@ class ESAPI:
 
         return self._ctx.serialize_resource(esys_handle)
 
+    @_requires_open
     def tr_deserialize(self, buffer: bytes) -> ESYS_TR:
         """Deserialization of an ESYS_TR from a byte buffer.
 

@@ -480,7 +480,7 @@ class ESYS_TR(TPM_FRIENDLY_INT):
 
     def __new__(cls, value: int, ectx: "ESAPI" = None):
         obj = super().__new__(cls, value)
-        if ectx is not None and not ectx.is_closed():
+        if ectx is not None and not ectx.closed:
             obj._ectx_ref = weakref.ref(ectx)
         else:
             obj._ectx_ref = None
@@ -493,7 +493,7 @@ class ESYS_TR(TPM_FRIENDLY_INT):
         if self._ectx_ref is None:
             return False
         ectx = self._ectx_ref()
-        if ectx is None or ectx.is_closed():
+        if ectx is None or ectx.closed:
             return False
         handle = ectx.tr_get_tpm_handle(self)
         if (handle & TPM2_HR.RANGE_MASK) in (
