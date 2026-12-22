@@ -4,7 +4,6 @@ import itertools
 import unittest
 
 from tpm2_pytss import *
-from tpm2_pytss.internal.utils import _lib_version_atleast
 from base64 import b64decode
 
 rsa_parent_key = b"""-----BEGIN RSA PRIVATE KEY-----
@@ -308,12 +307,6 @@ class TypesTest(unittest.TestCase):
             AttributeError, msg="TPM2B_PUBLIC has no field by the name of badfield"
         ):
             TPM2B_PUBLIC(badfield=1)
-
-    def test_TPM_OBJECT_init_cdata(self):
-        with self.assertRaises(
-            TypeError, msg="Unexpected _cdata type uint8_t, expected TPM2B_DIGEST"
-        ):
-            TPM2B_DIGEST(_cdata=ffi.new("uint8_t *"))
 
     def test_TPM2_ALG_parse(self):
         self.assertEqual(TPM2_ALG.parse("sha"), TPM2_ALG.SHA)
@@ -1398,7 +1391,8 @@ class TypesTest(unittest.TestCase):
 
         self.assertEqual(bytes(t1.point.x), bytes(t2.point.x))
         self.assertEqual(bytes(t1.point.y), bytes(t2.point.y))
-        self.assertNotEqual(t1._cdata, t2._cdata)
+        t1.point.x = b"changed"
+        self.assertEqual(bytes(t2.point.x), x)
 
         templ = TPMT_PUBLIC.parse(alg="ecc")
         templ2 = TPMT_PUBLIC(templ)
@@ -1851,15 +1845,11 @@ class TypesTest(unittest.TestCase):
             str(x)
 
     def test_TSS2_OBJECT(self):
-        if not _lib_version_atleast("tss2-policy", "4.0.0"):
-            self.skipTest("tss2-policy required")
         o = TSS2_OBJECT(handle=ESYS_TR.OWNER)
         self.assertEqual(o.handle, ESYS_TR.OWNER)
         self.assertIsInstance(o.handle, ESYS_TR)
 
     def test_TSS2_POLICY_PCR_SELECTIONS(self):
-        if not _lib_version_atleast("tss2-policy", "4.0.0"):
-            self.skipTest("tss2-policy required")
         select = TSS2_POLICY_PCR_SELECTIONS(
             pcr_select=TPMS_PCR_SELECT(sizeofSelect=1, pcrSelect=b"\xAA")
         )
@@ -1890,8 +1880,6 @@ class TypesTest(unittest.TestCase):
         )
 
     def test_TSS2_POLICY_PCR_SELECTION(self):
-        if not _lib_version_atleast("tss2-policy", "4.0.0"):
-            self.skipTest("tss2-policy required")
         s = TSS2_POLICY_PCR_SELECTION(
             type=TSS2_POLICY_PCR_SELECTOR.PCR_SELECT,
             selections=TSS2_POLICY_PCR_SELECTIONS(

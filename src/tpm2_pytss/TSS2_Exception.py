@@ -1,4 +1,3 @@
-from ._libtpm2_pytss import lib, ffi
 from typing import Union
 
 
@@ -12,28 +11,33 @@ class TSS2_Exception(RuntimeError):
             from .constants import TSS2_RC
 
             rc = TSS2_RC(rc)
-        errmsg = ffi.string(lib.Tss2_RC_Decode(rc)).decode()
-        super(TSS2_Exception, self).__init__(f"{errmsg}")
+        from .constants import TPM2_RC
+        from .internal.rcdecode import decode_rc
+
+        errmsg = decode_rc(rc)
+        super().__init__(errmsg)
 
         self._rc = rc
         self._handle = 0
         self._parameter = 0
         self._session = 0
         self._error = 0
-        if self._rc & lib.TPM2_RC_FMT1:
+        if self._rc & TPM2_RC.FMT1:
             self._parse_fmt1()
         else:
             self._error = self._rc
 
     def _parse_fmt1(self):
-        self._error = lib.TPM2_RC_FMT1 + (self.rc & 0x3F)
+        from .constants import TPM2_RC
 
-        if self.rc & lib.TPM2_RC_P:
-            self._parameter = (self.rc & lib.TPM2_RC_N_MASK) >> 8
-        elif self.rc & lib.TPM2_RC_S:
-            self._session = ((self.rc - lib.TPM2_RC_S) & lib.TPM2_RC_N_MASK) >> 8
+        self._error = int(TPM2_RC.FMT1 + (self.rc & (TPM2_RC.P - 1)))
+
+        if self.rc & TPM2_RC.P:
+            self._parameter = int((self.rc & TPM2_RC.N_MASK) // TPM2_RC.RC1)
+        elif self.rc & TPM2_RC.S:
+            self._session = int(((self.rc - TPM2_RC.S) & TPM2_RC.N_MASK) // TPM2_RC.RC1)
         else:
-            self._handle = (self.rc & lib.TPM2_RC_N_MASK) >> 8
+            self._handle = int((self.rc & TPM2_RC.N_MASK) // TPM2_RC.RC1)
 
     @property
     def rc(self):
@@ -63,4 +67,6 @@ class TSS2_Exception(RuntimeError):
     @property
     def fmt1(self):
         """bool: True if the error is related to a handle, parameter or session."""
-        return bool(self._rc & lib.TPM2_RC_FMT1)
+        from .constants import TPM2_RC
+
+        return bool(self._rc & TPM2_RC.FMT1)

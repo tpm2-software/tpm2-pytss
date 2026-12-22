@@ -12,7 +12,8 @@ The core libraries provide are:
 - tss2-rc: The Response Code API, which provides a way to convert ``TSS2_RC`` error codes into human readable strings: `See the RC spec <https://trustedcomputinggroup.org/resource/tcg-tss-2-0-response-code-api-specification/>`_.
 - tss2-tctildr: The TPM Command Transmission Interface, which provides a way to get bytes to and from a TPM: `See the TCTI spec <https://trustedcomputinggroup.org/resource/tss-tcti-specification/>`_.
 
-Under the hood, bindings are provided via `CFFI <https://cffi.readthedocs.io/en/latest/>`_. However, the Python API abstracts things quite a bit so you'll have to write less code.
+The TPM wire protocol, object model, and TSS APIs are implemented in Python, so
+installing the package does not require a compiler or system tpm2-tss headers.
 
 Supported versions of Python are:
 

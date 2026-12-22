@@ -9,18 +9,7 @@ The classes contained within can be initialized based on named argument value pa
 of key-value objects where the keys are the names of the associated type.
 
 """
-from ._libtpm2_pytss import ffi, lib
 
-from tpm2_pytss.internal.utils import (
-    _chkrc,
-    _fixup_cdata_kwargs,
-    _cpointer_to_ctype,
-    _fixup_classname,
-    _convert_to_python_native,
-    _mock_bail,
-    _ref_parent,
-    _lib_version_atleast,
-)
 from tpm2_pytss.internal.crypto import (
     _calculate_sym_unique,
     _get_digest_size,
@@ -32,6 +21,12 @@ from tpm2_pytss.internal.crypto import (
     _get_signature_bytes,
     private_to_key,
 )
+from tpm2_pytss.internal.mu import marshal as _marshal, unmarshal as _unmarshal
+from tpm2_pytss.internal.utils import (
+    _TPM2_TOOLS_MAGIC,
+    _TPM2_TOOLS_SESSION_VERSION,
+    _TPM2_TOOLS_VERSION,
+)
 import tpm2_pytss.constants as constants  # lgtm [py/import-and-import-from]
 from tpm2_pytss.constants import (
     TPMA_OBJECT,
@@ -42,14 +37,7 @@ from tpm2_pytss.constants import (
     TPM_INT_MU,
 )
 from typing import Union, Tuple, Optional
-import sys
-
-try:
-    from tpm2_pytss.internal.type_mapping import _type_map, _element_type_map
-except ImportError as e:
-    # this is needed so docs can be generated without building
-    if "sphinx" not in sys.modules:
-        raise e
+import ctypes
 
 import binascii
 import secrets
@@ -57,152 +45,229 @@ import secrets
 from cryptography.hazmat.primitives import serialization
 
 
+_TPM2_NUM_PCR_BANKS = 16
+_TPM2_PCR_LAST = constants.TPM2_MAX.PCRS - 1
+
+
 class ParserAttributeError(Exception):
     """Exception ocurred when when parsing."""
-
-    pass
 
 
 class TPM2_HANDLE(int, TPM_INT_MU):
     """A handle to a TPM address"""
 
+    _ctype_ = ctypes.c_uint32
 
-class TPM_BASE_OBJECT(object):
-    """Abstract Base class for all TPM Objects. Not suitable for direct instantiation."""
 
-    def __init__(self, _cdata=None, **kwargs):
+class TPM_BASE_OBJECT:
+    """Public marker shared by TPM structures and unions."""
 
-        # Rather than trying to mock the FFI interface, just avoid it and return
-        # the base object. This is really only needed for documentation, and it
-        # makes it work. Why Yes, this is a terrible hack (cough cough).
-        if _mock_bail():
+
+def _copy_storage(destination, source):
+    if not isinstance(source, TPM_BASE_OBJECT):
+        raise TypeError(f"expected a TPM object, got {type(source)}")
+    if ctypes.sizeof(destination) != ctypes.sizeof(source):
+        raise TypeError(
+            f"Cannot assign type {type(source)} to type {type(destination)}"
+        )
+    ctypes.memmove(
+        ctypes.addressof(destination),
+        ctypes.addressof(source),
+        ctypes.sizeof(destination),
+    )
+
+
+def _set_array(array, value):
+    element_type = type(array)._type_
+    if element_type is ctypes.c_ubyte:
+        if isinstance(value, str):
+            value = value.encode()
+        data = bytes(value)
+        if len(data) > len(array):
+            raise ValueError(
+                f"initializer of {len(data)} bytes exceeds capacity {len(array)}"
+            )
+        array[:] = b"\x00" * len(array)
+        array[: len(data)] = data
+        return
+
+    values = list(value)
+    if len(values) > len(array):
+        raise ValueError(
+            f"initializer of {len(values)} items exceeds capacity {len(array)}"
+        )
+    for index, item in enumerate(values):
+        if isinstance(array[index], TPM_BASE_OBJECT):
+            if not isinstance(item, TPM_BASE_OBJECT):
+                item = (
+                    element_type(**item)
+                    if isinstance(item, dict)
+                    else element_type(item)
+                )
+            _copy_storage(array[index], item)
+        else:
+            array[index] = int(item)
+
+
+class _TPMField:
+    """A public TPM field backed by a concrete ``ctypes`` field."""
+
+    __slots__ = (
+        "name",
+        "ctype",
+        "empty_selectors",
+        "public_type",
+        "length_from",
+        "selector_from",
+        "selectors",
+        "readonly",
+        "size_from",
+        "_storage",
+    )
+
+    def __init__(
+        self,
+        name,
+        ctype,
+        *,
+        empty_selectors=(),
+        public_type=None,
+        length_from=None,
+        selector_from=None,
+        selectors=(),
+        readonly=False,
+        size_from=None,
+    ):
+        self.name = name
+        self.ctype = ctype
+        self.empty_selectors = frozenset(empty_selectors)
+        self.public_type = public_type
+        self.length_from = length_from
+        self.selector_from = selector_from
+        self.selectors = frozenset(selectors)
+        self.readonly = readonly
+        self.size_from = size_from
+        self._storage = None
+
+    def bind(self, owner):
+        self._storage = getattr(owner, self.name)
+        setattr(owner, self.name, self)
+
+    def raw_get(self, instance):
+        return self._storage.__get__(instance, type(instance))
+
+    def raw_set(self, instance, value):
+        self._storage.__set__(instance, value)
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        value = self.raw_get(instance)
+        if self.size_from is not None:
+            size = int(getattr(instance, self.size_from))
+            return memoryview(value).cast("B")[:size]
+        if self.public_type is not None:
+            return self.public_type(value)
+        return value
+
+    def __set__(self, instance, value):
+        self.assign(instance, value)
+
+    def assign(self, instance, value, *, internal=False):
+        if self.readonly and not internal:
+            raise AttributeError(f"{self.name} is read only")
+
+        if issubclass(self.ctype, ctypes.Array):
+            if self.size_from is not None and isinstance(value, str):
+                value = value.encode()
+            _set_array(self.raw_get(instance), value)
+            if self.size_from is not None and not internal:
+                size_field = getattr(type(instance), self.size_from)
+                size_field.raw_set(instance, len(value))
             return
 
-        _cdata, kwargs = _fixup_cdata_kwargs(self, _cdata, kwargs)
-        object.__setattr__(self, "_cdata", _cdata)
-
-        tipe = _cpointer_to_ctype(self._cdata)
-
-        expected_cname = _fixup_classname(tipe)
-        # Because we alias TPM2B_AUTH as a TPM2B_DIGEST in the C code
-        if (
-            expected_cname != "TPM2B_DIGEST"
-            and expected_cname != self.__class__.__name__
-            and "TPM2B_" not in expected_cname
-        ):
-            raise TypeError(
-                f"Unexpected _cdata type {expected_cname}, expected {self.__class__.__name__}"
-            )
-        fields = {x[0]: x[1].type for x in tipe.fields}
-        for k, v in kwargs.items():
-            if k not in fields:
-                raise AttributeError(
-                    f"{self.__class__.__name__} has no field by the name of {k}"
+        if issubclass(self.ctype, (ctypes.Structure, ctypes.Union)):
+            if isinstance(value, dict):
+                value = self.ctype(**value)
+            elif issubclass(self.ctype, TPM2B_SIMPLE_OBJECT) and isinstance(
+                value, (str, bytes, bytearray, memoryview)
+            ):
+                value = self.ctype(value)
+            if not isinstance(value, TPM_BASE_OBJECT):
+                raise TypeError(
+                    f"expected {self.ctype.__name__} for "
+                    f"{type(instance).__name__}.{self.name}"
                 )
-            cname = fields[k]
-            if cname.kind not in ("primitive", "array", "enum"):
-                clsname = _fixup_classname(cname)
-                clazz = globals()[clsname]
-                # If subclass object is a TPM2B SIMPLE object, and we have a raw str, or bytes, convert
-                if issubclass(clazz, TPM2B_SIMPLE_OBJECT) and isinstance(
-                    v, (str, bytes)
-                ):
-                    _bytefield = clazz._get_bytefield()
-                    subobj = clazz(_cdata=None)
-                    setattr(subobj, _bytefield, v)
-                    v = subobj
-            TPM_BASE_OBJECT.__setattr__(self, k, v)
+            _copy_storage(self.raw_get(instance), value)
+            return
 
-    def __getattribute__(self, key):
-        try:
-            # go through object to avoid invoking THIS objects __getattribute__ call
-            # and thus infinite recursion
-            return object.__getattribute__(self, key)
-        except AttributeError:
-            # Ok the object has no idea what you're looking for... can we handle it?
-            # Yes we could use self._cdata as it will only recurse once, but lets avoid it.
-            _cdata = object.__getattribute__(self, "_cdata")
-
-            # Get the attribute they're looking for out of _cdata
-            x = getattr(_cdata, key)
-
-            tm = _type_map.get((self.__class__.__name__, key))
-            if tm is not None and hasattr(constants, tm):
-                c = getattr(constants, tm)
-                obj = c(x)
-            elif tm is not None:
-                obj = globals()[tm](x)
-            else:
-                obj = _convert_to_python_native(globals(), x, parent=self._cdata)
-            return obj
-
-    def __setattr__(self, key, value):
-
-        _value = value
-        _cdata = object.__getattribute__(self, "_cdata")
-        if isinstance(value, TPM_BASE_OBJECT):
-            tipe = ffi.typeof(value._cdata)
-            if tipe.kind in ["struct", "union"]:
-                value = value._cdata
-            else:
-                value = value._cdata[0]
-        try:
-            # Get _cdata without invoking getattr
-            setattr(_cdata, key, value)
-        except AttributeError:
-            object.__setattr__(self, key, value)
-        except TypeError as e:
-            data = getattr(_cdata, key)
-            tipe = ffi.typeof(data)
-            clsname = _fixup_classname(tipe)
-            clazz = None
-            try:
-                clazz = globals()[clsname]
-            except KeyError:
-                raise e
-
-            fn = getattr(clazz, "_get_bytefield", None)
-            if fn is None:
-                src = ffi.addressof(value)
-                x = getattr(_cdata, key)
-                dest = ffi.addressof(x)
-                a = ffi.typeof(src)
-                b = ffi.typeof(dest)
-                self_cls = type(getattr(self, key))
-                value_cls = type(_value)
-                if (
-                    a.cname != b.cname
-                    and not issubclass(self_cls, value_cls)
-                    or ffi.sizeof(value) != ffi.sizeof(x)
-                ):
-                    raise TypeError(
-                        f"Cannot assign type {value_cls} to type {self_cls}"
-                    )
-
-                ffi.memmove(dest, src, ffi.sizeof(value))
-                return
-
-            _bytefield = fn()
-            data = getattr(data, _bytefield)
-            tipe = ffi.typeof(data)
-            if tipe.kind != "array" or not issubclass(clazz, TPM2B_SIMPLE_OBJECT):
-                raise e
-
-            if isinstance(value, str):
-                value = value.encode()
-
-            subobj = clazz(_cdata=None)
-            setattr(subobj, _bytefield, value)
-            value = subobj
-
-            # recurse so we can get handling of setattr with Python wrapped data
-            setattr(self, key, value)
-
-    def __dir__(self):
-        return object.__dir__(self) + dir(self._cdata)
+        if not isinstance(value, int):
+            raise TypeError(
+                f"expected an integer for {type(instance).__name__}.{self.name}, "
+                f"got {type(value)}"
+            )
+        self.raw_set(instance, int(value))
 
 
-class TPM_OBJECT(TPM_BASE_OBJECT):
+class _TPMValue(TPM_BASE_OBJECT):
+    """Private implementation shared by the public ctypes base classes."""
+
+    _tpm_fields_ = ()
+
+    @classmethod
+    def _define_fields(cls, *fields):
+        cls._fields_ = [(field.name, field.ctype) for field in fields]
+        for field in fields:
+            field.bind(cls)
+        cls._tpm_fields_ = fields
+
+    @classmethod
+    def _value_field(cls):
+        ignored = {"size", "count"}
+        return next(
+            (field.name for field in cls._tpm_fields_ if field.name not in ignored),
+            None,
+        )
+
+    @classmethod
+    def _payload_field(cls):
+        return cls._tpm_fields_[1] if len(cls._tpm_fields_) == 2 else None
+
+    def _raw_field(self, name):
+        field = getattr(type(self), name)
+        if not isinstance(field, _TPMField):
+            raise AttributeError(name)
+        return field.raw_get(self)
+
+    def __init__(self, _initial=None, **kwargs):
+        if isinstance(_initial, type(self)):
+            _copy_storage(self, _initial)
+            if kwargs:
+                raise RuntimeError("Ambiguous call with a copy value and keywords")
+            return
+        if isinstance(_initial, dict):
+            if kwargs:
+                raise RuntimeError("Ambiguous call with a dictionary and keywords")
+            kwargs = _initial
+            _initial = None
+        if _initial is not None:
+            field_name = type(self)._value_field()
+            if field_name is None or kwargs:
+                raise RuntimeError(
+                    f"Ambiguous call, try using a named field for {type(self).__name__}"
+                )
+            kwargs[field_name] = _initial
+
+        field_names = {field.name for field in type(self)._tpm_fields_}
+        for key, item in kwargs.items():
+            if key not in field_names:
+                raise AttributeError(
+                    f"{type(self).__name__} has no field by the name of {key}"
+                )
+            setattr(self, key, item)
+
+
+class TPM_OBJECT(_TPMValue, ctypes.Structure):
     """Base class struct types, not suitable for direct instantiation."""
 
     def marshal(self):
@@ -211,19 +276,7 @@ class TPM_OBJECT(TPM_BASE_OBJECT):
         Returns:
             Returns the marshaled type as bytes.
         """
-        mfunc = getattr(lib, f"Tss2_MU_{self.__class__.__name__}_Marshal", None)
-        if mfunc is None:
-            raise RuntimeError(
-                f"No marshal function found for {self.__class__.__name__}"
-            )
-        _cdata = self._cdata
-        tipe = ffi.typeof(_cdata)
-        if tipe.kind != "pointer":
-            _cdata = ffi.new(f"{self.__class__.__name__} *", self._cdata)
-        offset = ffi.new("size_t *")
-        buf = ffi.new("uint8_t[4096]")
-        _chkrc(mfunc(_cdata, buf, 4096, offset))
-        return bytes(buf[0 : offset[0]])
+        return _marshal(self, type(self))
 
     @classmethod
     def unmarshal(cls, buf):
@@ -235,15 +288,9 @@ class TPM_OBJECT(TPM_BASE_OBJECT):
         Returns:
             Returns an instance of the current type and the number of bytes consumed.
         """
-        umfunc = getattr(lib, f"Tss2_MU_{cls.__name__}_Unmarshal", None)
-        if umfunc is None:
-            raise RuntimeError(f"No unmarshal function found for {cls.__name__}")
         if isinstance(buf, TPM2B_SIMPLE_OBJECT):
             buf = bytes(buf)
-        _cdata = ffi.new(f"{cls.__name__} *")
-        offset = ffi.new("size_t *")
-        _chkrc(umfunc(buf, len(buf), offset, _cdata))
-        return cls(_cdata=_cdata), offset[0]
+        return _unmarshal(buf, cls)
 
     def __eq__(self, other: "TPM_OBJECT") -> bool:
         if not isinstance(other, self.__class__):
@@ -255,71 +302,26 @@ class TPM_OBJECT(TPM_BASE_OBJECT):
 
 class TPM2B_SIMPLE_OBJECT(TPM_OBJECT):
     """Abstract Base class for all TPM2B Simple Objects. A Simple object contains only
-    a size and byte buffer fields. This is not suitable for direct instantiation."""
-
-    def __init__(self, _cdata=None, **kwargs):
-
-        _cdata, kwargs = _fixup_cdata_kwargs(self, _cdata, kwargs)
-        _bytefield = type(self)._get_bytefield()
-
-        for k, v in kwargs.items():
-            if k == "size":
-                raise AttributeError(f"{k} is read only")
-            if k != _bytefield:
-                raise AttributeError(f"{self.__name__} has no field {k}")
-
-            if isinstance(v, str):
-                v = v.encode()
-
-            setattr(_cdata, k, v)
-            _cdata.size = len(v)
-
-        super().__init__(_cdata=_cdata)
+    a size and byte buffer fields. Passing None constructs an empty buffer. This is
+    not suitable for direct instantiation."""
 
     @classmethod
     def _get_bytefield(cls):
-        tipe = ffi.typeof(f"{cls.__name__}")
-        for f in tipe.fields:
-            if f[0] != "size":
-                return f[0]
-        return None
-
-    def __setattr__(self, key, value):
-
-        if key == "size":
-            raise AttributeError(f"{key} is read only")
-
-        _bytefield = type(self)._get_bytefield()
-        if key == _bytefield:
-            if isinstance(value, str):
-                value = value.encode()
-            setattr(self._cdata, key, value)
-            self._cdata.size = len(value)
-        else:
-            super().__setattr__(key, value)
-
-    def __getattribute__(self, key):
-        _bytefield = type(self)._get_bytefield()
-        if key == _bytefield:
-            b = getattr(self._cdata, _bytefield)
-            rb = _ref_parent(b, self._cdata)
-            return memoryview(ffi.buffer(rb, self._cdata.size))
-        return super().__getattribute__(key)
+        return cls._payload_field().name
 
     def __len__(self):
-        return self._cdata.size
+        return self.size
 
     def __getitem__(self, index):
         _bytefield = type(self)._get_bytefield()
         buf = getattr(self, _bytefield)
         if isinstance(index, int):
-            if index >= self._cdata.size:
+            if index >= self.size:
                 raise IndexError("out of range")
             return buf[index]
-        elif isinstance(index, slice):
+        if isinstance(index, slice):
             return buf[index]
-        else:
-            raise TypeError("index must an int or a slice")
+        raise TypeError("index must an int or a slice")
 
     def __bytes__(self):
         _bytefield = type(self)._get_bytefield()
@@ -377,87 +379,44 @@ class TPML_OBJECT(TPM_OBJECT):
     """Abstract Base class for all TPML Objects. A TPML object is an object that
     contains a list of objects. This is not suitable for direct instantiation."""
 
-    def __init__(self, _cdata=None, **kwargs):
+    _element_type_ = None
 
-        _cdata, kwargs = _fixup_cdata_kwargs(self, _cdata, kwargs)
-        super().__init__(_cdata=_cdata)
-
-        # Nothing todo
-        if len(kwargs) == 0:
+    def __init__(self, _initial=None, **kwargs):
+        if isinstance(_initial, type(self)):
+            super().__init__(_initial)
+            if kwargs:
+                raise RuntimeError("Ambiguous call with a copy value and keywords")
             return
-
-        key = [*kwargs][0]
-
-        cdata_array = self._cdata.__getattribute__(key)
-
-        if isinstance(kwargs[key], TPM_OBJECT):
-            kwargs[key] = [kwargs[key]]
-
-        if not isinstance(kwargs[key], (list, tuple)):
+        if isinstance(_initial, dict):
+            if kwargs:
+                raise RuntimeError("Ambiguous call with a dictionary and keywords")
+            kwargs = _initial
+            _initial = None
+        field_name = type(self)._payload_field().name
+        if _initial is not None:
+            if kwargs:
+                raise RuntimeError(
+                    f"Ambiguous call, try using key {field_name} in parameters"
+                )
+            kwargs[field_name] = _initial
+        super().__init__()
+        if not kwargs:
+            return
+        if len(kwargs) != 1 or field_name not in kwargs:
+            bad = next(iter(kwargs))
+            raise AttributeError(
+                f"{type(self).__name__} has no field by the name of {bad}"
+            )
+        values = kwargs[field_name]
+        if isinstance(values, TPM_OBJECT):
+            values = [values]
+        if not isinstance(values, (list, tuple)):
             raise TypeError(
                 "Expected initializer for TPML data types to be a list or tuple"
             )
-
-        expected_class = TPM_OBJECT
-        try:
-            tipe = ffi.typeof(cdata_array[0])
-            clsname = _fixup_classname(tipe)
-            expected_class = globals()[clsname]
-        except TypeError:
-            # Was a native type, just use it
-            pass
-
-        for i, x in enumerate(kwargs[key]):
-            if not isinstance(x, (expected_class, int)):
-                try:
-                    x = expected_class(x)
-                except TypeError:
-                    # Provide a better error message
-                    raise TypeError(
-                        f'Expected item at index {i} to be a TPM_OBJECT, got: "{type(x)}"'
-                    )
-
-            cdata_array[i] = x._cdata[0] if isinstance(x, TPM_OBJECT) else x
-
-        self._cdata.count = len(kwargs[key])
-
-    def __getattribute__(self, key):
-
-        try:
-            # Can the parent handle it?
-            x = TPM_OBJECT.__getattribute__(self, key)
-            return x
-        except TypeError:
-            pass
-
-        # Must be a TPML style array
-        # Get cdata without implicitly invoking a derived classes __getattribute__
-        # This will prevent recursion and stack depth issues.
-        _cdata = object.__getattribute__(self, "_cdata")
-
-        # This will invoke the CFFI implementation, so getattr is safe here.
-        x = getattr(_cdata, key)
-
-        # If this isn't a CFFI type, something wen't crazy, and typeof() will raise TypeError.
-        tipe = ffi.typeof(x)
-        if tipe.kind != "array":
-            raise TypeError(
-                f'Unknown scalar conversion for kind "{tipe.kind}" for key "{key}"'
-            )
-
-        # subclasses in the arrays within the CTypes are fixed, so
-        # we only need to do this once
-        clsname = _fixup_classname(tipe.item)
-        subclass = globals()[clsname]
-
-        l = []
-        # do not go through __len__
-        count = _cdata.count
-        for i in range(0, count):
-            obj = subclass(_cdata=x[i])
-            l.append(obj)
-
-        return l
+        array = self._raw_field(field_name)
+        _set_array(array, values)
+        type(self).count.raw_set(self, len(values))
 
     def __getitem__(self, item):
         item_was_int = isinstance(item, int)
@@ -471,44 +430,28 @@ class TPML_OBJECT(TPM_OBJECT):
                 f"list indices must be integers or slices, not {type(item)}"
             )
 
-        # figure out what part named _cdata to go into
-        tipe = ffi.typeof(self._cdata)
-        if tipe.kind == "pointer":
-            tipe = tipe.item
+        field_name = type(self)._payload_field().name
+        value_list = self._raw_field(field_name)
+        if item_was_int:
+            if item < 0:
+                item += len(self)
+            if item < 0 or item >= len(self):
+                raise IndexError("list index out of range")
+            values = [value_list[item]]
+        else:
+            values = value_list[slice(*item.indices(len(self)))]
 
-        field_name = next((v[0] for v in tipe.fields if v[0] != "count"), None)
+        element_type = type(self)._element_type_
+        if isinstance(element_type, type) and issubclass(element_type, int):
+            values = [element_type(x) for x in values]
 
-        if isinstance(item, int):
-            item = slice(item, item + 1)
-
-        if item.stop is None:
-            item = slice(item.start, len(self) - 1, item.step)
-
-        # get the cdata field
-        cdata_list = self._cdata.__getattribute__(field_name)
-        cdatas = cdata_list[item]
-
-        tm = _element_type_map.get(self.__class__.__name__)
-        if tm is not None and hasattr(constants, tm):
-            c = getattr(constants, tm)
-            cdatas = [c(x) for x in cdatas]
-        elif tm is not None:
-            cdatas = [globals()[tm](x) for x in cdatas]
-
-        if len(cdatas) > 0 and not isinstance(cdatas[0], ffi.CData):
-            return cdatas[0] if item_was_int else cdatas
-
-        # convert it to python native
-        objects = [_convert_to_python_native(globals(), x, self._cdata) for x in cdatas]
-
-        if isinstance(objects[0], TPM2B_SIMPLE_OBJECT):
-            objects = [bytes(x) for x in objects]
-
-        return objects[0] if item_was_int else objects
+        if values and isinstance(values[0], TPM2B_SIMPLE_OBJECT):
+            values = [bytes(x) for x in values]
+        return values[0] if item_was_int else values
 
     def __len__(self):
 
-        return self._cdata.count
+        return self.count
 
     def __setitem__(self, key, value):
 
@@ -520,13 +463,8 @@ class TPML_OBJECT(TPM_OBJECT):
                 f"expected value to be TPM_OBJECT or integer not {type(value)}"
             )
 
-        tipe = ffi.typeof(self._cdata)
-        if tipe.kind == "pointer":
-            tipe = tipe.item
-
-        field_name = next((v[0] for v in tipe.fields if v[0] != "count"), None)
-
-        cdata_list = self._cdata.__getattribute__(field_name)
+        field_name = type(self)._payload_field().name
+        value_list = self._raw_field(field_name)
 
         # make everything looks like slice
         if isinstance(key, int):
@@ -539,20 +477,32 @@ class TPML_OBJECT(TPM_OBJECT):
         if len(r) != len(value):
             raise ValueError("Expected {len(r)} items to unpack, got: {len(value)}")
 
-        for value_offset, cdata_offset in enumerate(r):
+        for value_offset, array_offset in enumerate(r):
             x = value[value_offset]
-            x = x._cdata[0] if isinstance(x, TPM_OBJECT) else x
-            cdata_list[cdata_offset] = x
+            if isinstance(value_list[array_offset], TPM_BASE_OBJECT):
+                if not isinstance(x, TPM_BASE_OBJECT):
+                    x = type(value_list[array_offset])(x)
+                _copy_storage(value_list[array_offset], x)
+            else:
+                value_list[array_offset] = int(x)
 
-        if key.stop > self._cdata.count:
-            self._cdata.count = key.stop
+        if key.stop > self.count:
+            type(self).count.raw_set(self, key.stop)
 
     def __iter__(self):
         return TPML_Iterator(self)
 
 
-class TPMU_OBJECT(TPM_BASE_OBJECT):
+class TPMU_OBJECT(_TPMValue, ctypes.Union):
     """Base class for union types, not suitable for direct instantiation."""
+
+    @classmethod
+    def _select_field(cls, selector):
+        selector = int(selector)
+        return next(
+            (field for field in cls._tpm_fields_ if selector in field.selectors),
+            None,
+        )
 
     def marshal(self, selector: int) -> bytes:
         """Marshal union instance into bytes.
@@ -562,19 +512,7 @@ class TPMU_OBJECT(TPM_BASE_OBJECT):
         Returns:
             Returns the marshaled type as bytes.
         """
-        mfunc = getattr(lib, f"Tss2_MU_{self.__class__.__name__}_Marshal", None)
-        if mfunc is None:
-            raise RuntimeError(
-                f"No marshal function found for {self.__class__.__name__}"
-            )
-        _cdata = self._cdata
-        tipe = ffi.typeof(_cdata)
-        if tipe.kind != "pointer":
-            _cdata = ffi.new(f"{self.__class__.__name__} *", self._cdata)
-        offset = ffi.new("size_t *")
-        buf = ffi.new("uint8_t[4096]")
-        _chkrc(mfunc(_cdata, selector, buf, 4096, offset))
-        return bytes(buf[0 : offset[0]])
+        return _marshal(self, type(self), selector)
 
     @classmethod
     def unmarshal(cls, selector: int, buf: bytes):
@@ -587,15 +525,9 @@ class TPMU_OBJECT(TPM_BASE_OBJECT):
         Returns:
             Returns an instance of the current type and the number of bytes consumed.
         """
-        umfunc = getattr(lib, f"Tss2_MU_{cls.__name__}_Unmarshal", None)
-        if umfunc is None:
-            raise RuntimeError(f"No unmarshal function found for {cls.__name__}")
         if isinstance(buf, TPM2B_SIMPLE_OBJECT):
             buf = bytes(buf)
-        _cdata = ffi.new(f"{cls.__name__} *")
-        offset = ffi.new("size_t *")
-        _chkrc(umfunc(buf, len(buf), offset, selector, _cdata))
-        return cls(_cdata=_cdata), offset[0]
+        return _unmarshal(buf, cls, selector)
 
 
 class TPMU_PUBLIC_PARMS(TPMU_OBJECT):
@@ -700,8 +632,8 @@ class TPMT_SYM_DEF(TPM_OBJECT):
         return t
 
 
-class TPMT_SYM_DEF_OBJECT(TPMT_SYM_DEF):
-    pass
+class TPMT_SYM_DEF_OBJECT(TPM_OBJECT):
+    parse = classmethod(TPMT_SYM_DEF.parse.__func__)
 
 
 class TPMT_PUBLIC(TPM_OBJECT):
@@ -1045,7 +977,7 @@ class TPMT_PUBLIC(TPM_OBJECT):
         # at this point we either have scheme as a scheme or an asym detail
         try:
             TPMT_PUBLIC._handle_scheme(scheme, templ)
-        except ValueError as e:
+        except ValueError:
             # nope try it as asymdetail
             symdetail = scheme
 
@@ -1309,11 +1241,11 @@ class TPM2B_PUBLIC(TPM_OBJECT):
                 TP2B_PUBLIC.from_pem(ecc_key_pem)
         """
 
-        pa = TPMT_PUBLIC.from_pem(
-            data, nameAlg, objectAttributes, symmetric, scheme, password
+        return cls(
+            publicArea=TPMT_PUBLIC.from_pem(
+                data, nameAlg, objectAttributes, symmetric, scheme, password
+            )
         )
-        p = cls(publicArea=pa)
-        return p
 
     def to_pem(self) -> bytes:
         """Encode the public key as PEM encoded ASN.1.
@@ -1546,7 +1478,7 @@ class TPM2B_SENSITIVE(TPM_OBJECT):
         Example:
             .. code-block:: python
 
-                secret = b"\xF1" * 32
+                secret = b"\xf1" * 32
                 sens, pub = TPM2B_SENSITIVE.symcipher_from_secret(secret)
         """
         sa, pa = TPMT_SENSITIVE.symcipher_from_secret(
@@ -1768,9 +1700,9 @@ class TPML_PCR_SELECTION(TPML_OBJECT):
                 )
 
         count = len(selectors)
-        if count > lib.TPM2_NUM_PCR_BANKS:
+        if count > _TPM2_NUM_PCR_BANKS:
             raise ValueError(
-                f"PCR Selection list greater than {lib.TPM2_NUM_PCR_BANKS}, "
+                f"PCR Selection list greater than {_TPM2_NUM_PCR_BANKS}, "
                 f"got {len(selectors)}"
             )
 
@@ -1858,13 +1790,21 @@ class TPMS_CONTEXT(TPM_OBJECT):
             ValueError: if the header contains bad values
         """
         magic = int.from_bytes(data[0:4], byteorder="big")
-        if magic != 0xBADCC0DE:
-            raise ValueError(f"bad magic, expected 0xBADCC0DE, got 0x{magic:X}")
+        if magic != _TPM2_TOOLS_MAGIC:
+            raise ValueError(
+                f"bad magic, expected 0x{_TPM2_TOOLS_MAGIC:X}, got 0x{magic:X}"
+            )
         version = int.from_bytes(data[4:8], byteorder="big")
-        if version not in (1, 2):
-            raise ValueError(f"bad version, expected 1 or 2, got {version}")
+        if version not in (
+            _TPM2_TOOLS_VERSION,
+            _TPM2_TOOLS_SESSION_VERSION,
+        ):
+            raise ValueError(
+                f"bad version, expected {_TPM2_TOOLS_VERSION} or "
+                f"{_TPM2_TOOLS_SESSION_VERSION}, got {version}"
+            )
         ctx = cls()
-        if version == 2:
+        if version == _TPM2_TOOLS_SESSION_VERSION:
             # tpm2-tools version 2 context format is:
             # magic + version 2 + TPM2_SE + TPM2_ALG + version 1 context
             # as we can't store the session type or digest alg, just skip them
@@ -1900,24 +1840,27 @@ class TPMS_CONTEXT(TPM_OBJECT):
                 "session_type and auth_hash most be defined for session contexts"
             )
 
-        version = 1
+        chunks = []
         if session_type is not None:
-            version = 2
-
-        data = b""
-
-        if version == 2:
-            data = int(0xBADCC0DE).to_bytes(4, "big") + version.to_bytes(4, "big")
-            data = data + session_type.to_bytes(1, "big")
-            data = data + auth_hash.to_bytes(2, "big")
-
-        data = data + int(0xBADCC0DE).to_bytes(4, "big") + int(1).to_bytes(4, "big")
-        data = data + self.hierarchy.to_bytes(4, "big")
-        data = data + self.savedHandle.to_bytes(4, "big")
-        data = data + self.sequence.to_bytes(8, "big")
-        data = data + self.contextBlob.marshal()
-
-        return data
+            chunks.extend(
+                (
+                    _TPM2_TOOLS_MAGIC.to_bytes(4, "big"),
+                    _TPM2_TOOLS_SESSION_VERSION.to_bytes(4, "big"),
+                    session_type.to_bytes(1, "big"),
+                    auth_hash.to_bytes(2, "big"),
+                )
+            )
+        chunks.extend(
+            (
+                _TPM2_TOOLS_MAGIC.to_bytes(4, "big"),
+                _TPM2_TOOLS_VERSION.to_bytes(4, "big"),
+                self.hierarchy.to_bytes(4, "big"),
+                self.savedHandle.to_bytes(4, "big"),
+                self.sequence.to_bytes(8, "big"),
+                self.contextBlob.marshal(),
+            )
+        )
+        return b"".join(chunks)
 
 
 class TPMS_CONTEXT_DATA(TPM_OBJECT):
@@ -1985,18 +1928,18 @@ class TPMS_PCR_SELECTION(TPM_OBJECT):
         if bool(self.hash) != bool(pcrs):
             raise ValueError("hash and pcrs MUST be specified")
 
-        self._cdata.sizeofSelect = 3
+        self.sizeofSelect = 3
 
         if pcrs == "all" or (len(pcrs) == 1 and pcrs[0] == "all"):
-            self._cdata.pcrSelect[0] = 0xFF
-            self._cdata.pcrSelect[1] = 0xFF
-            self._cdata.pcrSelect[2] = 0xFF
+            self.pcrSelect[0] = 0xFF
+            self.pcrSelect[1] = 0xFF
+            self.pcrSelect[2] = 0xFF
             return
 
         for pcr in pcrs:
-            if pcr < 0 or pcr > lib.TPM2_PCR_LAST:
+            if pcr < 0 or pcr > _TPM2_PCR_LAST:
                 raise ValueError(f"PCR Index out of range, got {pcr}")
-            self._cdata.pcrSelect[pcr // 8] |= 1 << (pcr % 8)
+            self.pcrSelect[pcr // 8] |= 1 << (pcr % 8)
 
     @staticmethod
     def parse(selection: str) -> "TPMS_PCR_SELECTION":
@@ -2202,7 +2145,7 @@ class TPMT_SENSITIVE(TPM_OBJECT):
             raise ValueError(
                 f"invalid seed size, expected {digsize} but got {len(seed)}"
             )
-        elif not seed:
+        if not seed:
             seed = secrets.token_bytes(digsize)
         pub.unique.keyedHash = _calculate_sym_unique(nameAlg, secret, seed)
         priv = cls(sensitiveType=TPM2_ALG.KEYEDHASH)
@@ -2239,7 +2182,7 @@ class TPMT_SENSITIVE(TPM_OBJECT):
         nbits = len(secret) * 8
         if algorithm == TPM2_ALG.SM4 and nbits != 128:
             raise ValueError(f"invalid key size, expected 128, got {nbits}")
-        elif nbits not in (128, 192, 256):
+        if nbits not in (128, 192, 256):
             raise ValueError(
                 f"invalid key size, expected 128, 192 or 256 bits, got {nbits}"
             )
@@ -2254,7 +2197,7 @@ class TPMT_SENSITIVE(TPM_OBJECT):
             raise ValueError(
                 f"invalid seed size, expected {digsize} but got {len(seed)}"
             )
-        elif not seed:
+        if not seed:
             seed = secrets.token_bytes(digsize)
         pub.unique.sym = _calculate_sym_unique(nameAlg, secret, seed)
         priv = cls(sensitiveType=TPM2_ALG.SYMCIPHER)
@@ -2277,11 +2220,9 @@ class TPMT_SENSITIVE(TPM_OBJECT):
             else serialization.BestAvailableEncryption(password)
         )
 
-        data = k.private_bytes(
+        return k.private_bytes(
             encoding=encoding, format=format, encryption_algorithm=enc_alg
         )
-
-        return data
 
     def to_pem(self, public: TPMT_PUBLIC, password: bytes = None):
         """Encode the key as PEM encoded ASN.1.
@@ -2402,7 +2343,7 @@ class TPMT_TK_VERIFIED(TPM_OBJECT):
     pass
 
 
-class TPM2B_TIMEOUT(TPM_OBJECT):
+class TPM2B_TIMEOUT(TPM2B_SIMPLE_OBJECT):
     pass
 
 
@@ -2442,13 +2383,868 @@ class TPMS_SCHEME_HMAC(TPM_OBJECT):
     pass
 
 
-if _lib_version_atleast("tss2-policy", "4.0.0"):
+class TSS2_OBJECT(TPM_OBJECT):
+    pass
 
-    class TSS2_OBJECT(TPM_OBJECT):
-        pass
 
-    class TSS2_POLICY_PCR_SELECTIONS(TPM_OBJECT):
-        pass
+class TSS2_POLICY_PCR_SELECTIONS(TPM_OBJECT):
+    pass
 
-    class TSS2_POLICY_PCR_SELECTION(TPM_OBJECT):
-        pass
+
+class TSS2_POLICY_PCR_SELECTION(TPM_OBJECT):
+    pass
+
+
+# Types present in the TPM 2.0 public structures but not previously materialized
+# as Python classes.  Keeping every layout on a concrete class means the wire
+# marshaler never needs a parallel object model.
+class TPM2B_DERIVE(TPM2B_SIMPLE_OBJECT):
+    pass
+
+
+class TPM2B_LABEL(TPM2B_SIMPLE_OBJECT):
+    pass
+
+
+class TPM2B_MAX_CAP_BUFFER(TPM2B_SIMPLE_OBJECT):
+    pass
+
+
+class TPML_ACT_DATA(TPML_OBJECT):
+    pass
+
+
+class TPML_PCRVALUES(TPML_OBJECT):
+    pass
+
+
+class TPML_TAGGED_POLICY(TPML_OBJECT):
+    pass
+
+
+class TPMS_ACT_DATA(TPM_OBJECT):
+    pass
+
+
+class TPMS_DERIVE(TPM_OBJECT):
+    pass
+
+
+class TPMS_NV_DIGEST_CERTIFY_INFO(TPM_OBJECT):
+    pass
+
+
+class TPMS_PCRVALUE(TPM_OBJECT):
+    pass
+
+
+class TPMS_TAGGED_POLICY(TPM_OBJECT):
+    pass
+
+
+class TPMU_ENCRYPTED_SECRET(TPMU_OBJECT):
+    pass
+
+
+class TPMU_NAME(TPMU_OBJECT):
+    pass
+
+
+class TPMU_SENSITIVE_CREATE(TPMU_OBJECT):
+    pass
+
+
+# Each public TPM class owns its ctypes fields and the metadata needed to
+# expose them as Python values.  Declarations are ordered by their by-value
+# dependencies; no parallel type registry is used.
+
+
+def _define_sized_buffer(cls, capacity, field_name="buffer"):
+    capacity = int(capacity)
+    cls._define_fields(
+        _TPMField("size", ctypes.c_uint16, readonly=True),
+        _TPMField(field_name, ctypes.c_uint8 * capacity, size_from="size"),
+    )
+
+
+def _define_sized_object(cls, field_name, field_type):
+    cls._define_fields(
+        _TPMField("size", ctypes.c_uint16),
+        _TPMField(field_name, field_type),
+    )
+
+
+def _define_tpml(cls, field_name, storage_type, capacity, element_type=None):
+    capacity = int(capacity)
+    cls._define_fields(
+        _TPMField("count", ctypes.c_uint32),
+        _TPMField(field_name, storage_type * capacity),
+    )
+    cls._element_type_ = element_type or storage_type
+
+
+def _define_ticket(cls):
+    cls._define_fields(
+        _TPMField("tag", ctypes.c_uint16, public_type=constants.TPM2_ST),
+        _TPMField("hierarchy", ctypes.c_uint32, public_type=constants.TPM2_RH),
+        _TPMField("digest", TPM2B_DIGEST),
+    )
+
+
+def _define_hash_scheme(cls):
+    cls._define_fields(_TPMField("hashAlg", ctypes.c_uint16))
+
+
+TPMS_SCHEME_HASH._define_fields(
+    _TPMField("hashAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+)
+
+TPMS_SCHEME_XOR._define_fields(
+    _TPMField("hashAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("kdf", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+)
+
+TPMS_EMPTY._define_fields(
+    _TPMField("empty", ctypes.c_uint8 * 1),
+)
+TPMS_EMPTY._wire_empty_ = True
+
+TPMU_SCHEME_KEYEDHASH._define_fields(
+    _TPMField("hmac", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.HMAC,)),
+    _TPMField("exclusiveOr", TPMS_SCHEME_XOR, selectors=(TPM2_ALG.XOR,)),
+    _TPMField("null", TPMS_EMPTY, selectors=(TPM2_ALG.NULL,)),
+)
+
+TPMT_KEYEDHASH_SCHEME._define_fields(
+    _TPMField("scheme", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("details", TPMU_SCHEME_KEYEDHASH, selector_from="scheme"),
+)
+
+TPMS_KEYEDHASH_PARMS._define_fields(
+    _TPMField("scheme", TPMT_KEYEDHASH_SCHEME),
+)
+
+TPMU_SYM_KEY_BITS._define_fields(
+    _TPMField("aes", ctypes.c_uint16, selectors=(TPM2_ALG.AES,)),
+    _TPMField("sm4", ctypes.c_uint16, selectors=(TPM2_ALG.SM4,)),
+    _TPMField("camellia", ctypes.c_uint16, selectors=(TPM2_ALG.CAMELLIA,)),
+    _TPMField("sym", ctypes.c_uint16),
+    _TPMField(
+        "exclusiveOr",
+        ctypes.c_uint16,
+        public_type=constants.TPM2_ALG,
+        selectors=(TPM2_ALG.XOR,),
+    ),
+    _TPMField("null", TPMS_EMPTY, selectors=(TPM2_ALG.NULL,)),
+)
+
+TPMU_SYM_MODE._define_fields(
+    _TPMField(
+        "aes",
+        ctypes.c_uint16,
+        public_type=constants.TPM2_ALG,
+        selectors=(TPM2_ALG.AES,),
+    ),
+    _TPMField(
+        "sm4",
+        ctypes.c_uint16,
+        public_type=constants.TPM2_ALG,
+        selectors=(TPM2_ALG.SM4,),
+    ),
+    _TPMField(
+        "camellia",
+        ctypes.c_uint16,
+        public_type=constants.TPM2_ALG,
+        selectors=(TPM2_ALG.CAMELLIA,),
+    ),
+    _TPMField("sym", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("exclusiveOr", TPMS_EMPTY, selectors=(TPM2_ALG.XOR,)),
+    _TPMField("null", TPMS_EMPTY, selectors=(TPM2_ALG.NULL,)),
+)
+
+TPMT_SYM_DEF_OBJECT._define_fields(
+    _TPMField("algorithm", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField(
+        "keyBits",
+        TPMU_SYM_KEY_BITS,
+        selector_from="algorithm",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+    _TPMField(
+        "mode",
+        TPMU_SYM_MODE,
+        selector_from="algorithm",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+)
+
+TPMS_SYMCIPHER_PARMS._define_fields(
+    _TPMField("sym", TPMT_SYM_DEF_OBJECT),
+)
+
+TPMS_SCHEME_ECDAA._define_fields(
+    _TPMField("hashAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("count", ctypes.c_uint16),
+)
+
+TPMU_ASYM_SCHEME._define_fields(
+    _TPMField("ecdh", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.ECDH,)),
+    _TPMField("ecmqv", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.ECMQV,)),
+    _TPMField("rsassa", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.RSASSA,)),
+    _TPMField("rsapss", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.RSAPSS,)),
+    _TPMField("ecdsa", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.ECDSA,)),
+    _TPMField("ecdaa", TPMS_SCHEME_ECDAA, selectors=(TPM2_ALG.ECDAA,)),
+    _TPMField("sm2", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.SM2,)),
+    _TPMField("ecschnorr", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.ECSCHNORR,)),
+    _TPMField("rsaes", TPMS_EMPTY, selectors=(TPM2_ALG.RSAES,)),
+    _TPMField("oaep", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.OAEP,)),
+    _TPMField("anySig", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.RSA,)),
+    _TPMField("null", TPMS_EMPTY, selectors=(TPM2_ALG.NULL,)),
+)
+
+TPMT_RSA_SCHEME._define_fields(
+    _TPMField("scheme", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField(
+        "details",
+        TPMU_ASYM_SCHEME,
+        selector_from="scheme",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+)
+
+TPMS_RSA_PARMS._define_fields(
+    _TPMField("symmetric", TPMT_SYM_DEF_OBJECT),
+    _TPMField("scheme", TPMT_RSA_SCHEME),
+    _TPMField("keyBits", ctypes.c_uint16),
+    _TPMField("exponent", ctypes.c_uint32),
+)
+
+TPMT_ECC_SCHEME._define_fields(
+    _TPMField("scheme", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField(
+        "details",
+        TPMU_ASYM_SCHEME,
+        selector_from="scheme",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+)
+
+TPMU_KDF_SCHEME._define_fields(
+    _TPMField("mgf1", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.MGF1,)),
+    _TPMField("kdf1_sp800_56a", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.KDF1_SP800_56A,)),
+    _TPMField("kdf2", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.KDF2,)),
+    _TPMField("kdf1_sp800_108", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.KDF1_SP800_108,)),
+    _TPMField("null", TPMS_EMPTY, selectors=(TPM2_ALG.NULL,)),
+)
+
+TPMT_KDF_SCHEME._define_fields(
+    _TPMField("scheme", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField(
+        "details",
+        TPMU_KDF_SCHEME,
+        selector_from="scheme",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+)
+
+TPMS_ECC_PARMS._define_fields(
+    _TPMField("symmetric", TPMT_SYM_DEF_OBJECT),
+    _TPMField("scheme", TPMT_ECC_SCHEME),
+    _TPMField("curveID", ctypes.c_uint16, public_type=constants.TPM2_ECC_CURVE),
+    _TPMField("kdf", TPMT_KDF_SCHEME),
+)
+
+TPMT_ASYM_SCHEME._define_fields(
+    _TPMField("scheme", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField(
+        "details",
+        TPMU_ASYM_SCHEME,
+        selector_from="scheme",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+)
+
+TPMS_ASYM_PARMS._define_fields(
+    _TPMField("symmetric", TPMT_SYM_DEF_OBJECT),
+    _TPMField("scheme", TPMT_ASYM_SCHEME),
+)
+
+TPMU_PUBLIC_PARMS._define_fields(
+    _TPMField("keyedHashDetail", TPMS_KEYEDHASH_PARMS, selectors=(TPM2_ALG.KEYEDHASH,)),
+    _TPMField("symDetail", TPMS_SYMCIPHER_PARMS, selectors=(TPM2_ALG.SYMCIPHER,)),
+    _TPMField("rsaDetail", TPMS_RSA_PARMS, selectors=(TPM2_ALG.RSA,)),
+    _TPMField("eccDetail", TPMS_ECC_PARMS, selectors=(TPM2_ALG.ECC,)),
+    _TPMField("asymDetail", TPMS_ASYM_PARMS),
+)
+
+TPMT_PUBLIC_PARMS._define_fields(
+    _TPMField("type", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("parameters", TPMU_PUBLIC_PARMS, selector_from="type"),
+)
+
+_define_sized_buffer(TPM2B_NAME, 68, "name")
+
+TPMT_SYM_DEF._define_fields(
+    _TPMField("algorithm", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField(
+        "keyBits",
+        TPMU_SYM_KEY_BITS,
+        selector_from="algorithm",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+    _TPMField(
+        "mode",
+        TPMU_SYM_MODE,
+        selector_from="algorithm",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+)
+
+_define_sized_buffer(TPM2B_DIGEST, 64)
+
+_define_sized_buffer(TPM2B_PUBLIC_KEY_RSA, 512)
+
+_define_sized_buffer(TPM2B_ECC_PARAMETER, 128)
+
+TPMS_ECC_POINT._define_fields(
+    _TPMField("x", TPM2B_ECC_PARAMETER),
+    _TPMField("y", TPM2B_ECC_PARAMETER),
+)
+
+_define_sized_buffer(TPM2B_LABEL, 32)
+
+TPMS_DERIVE._define_fields(
+    _TPMField("label", TPM2B_LABEL),
+    _TPMField("context", TPM2B_LABEL),
+)
+
+TPMU_PUBLIC_ID._define_fields(
+    _TPMField("keyedHash", TPM2B_DIGEST, selectors=(TPM2_ALG.KEYEDHASH,)),
+    _TPMField("sym", TPM2B_DIGEST, selectors=(TPM2_ALG.SYMCIPHER,)),
+    _TPMField("rsa", TPM2B_PUBLIC_KEY_RSA, selectors=(TPM2_ALG.RSA,)),
+    _TPMField("ecc", TPMS_ECC_POINT, selectors=(TPM2_ALG.ECC,)),
+    _TPMField("derive", TPMS_DERIVE),
+)
+
+TPMT_PUBLIC._define_fields(
+    _TPMField("type", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("nameAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("objectAttributes", ctypes.c_uint32, public_type=constants.TPMA_OBJECT),
+    _TPMField("authPolicy", TPM2B_DIGEST),
+    _TPMField("parameters", TPMU_PUBLIC_PARMS, selector_from="type"),
+    _TPMField("unique", TPMU_PUBLIC_ID, selector_from="type"),
+)
+
+_define_sized_buffer(TPM2B_ATTEST, 2304, "attestationData")
+
+_define_sized_buffer(TPM2B_CONTEXT_DATA, 5188)
+
+_define_sized_buffer(TPM2B_CONTEXT_SENSITIVE, constants.TPM2_MAX.CONTEXT_SIZE)
+
+TPMS_PCR_SELECTION._define_fields(
+    _TPMField("hash", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("sizeofSelect", ctypes.c_uint8),
+    _TPMField("pcrSelect", ctypes.c_uint8 * 4, length_from="sizeofSelect"),
+)
+
+_define_tpml(TPML_PCR_SELECTION, "pcrSelections", TPMS_PCR_SELECTION, 16)
+
+_define_sized_buffer(TPM2B_DATA, 64)
+
+TPMS_CREATION_DATA._define_fields(
+    _TPMField("pcrSelect", TPML_PCR_SELECTION),
+    _TPMField("pcrDigest", TPM2B_DIGEST),
+    _TPMField("locality", ctypes.c_uint8, public_type=constants.TPMA_LOCALITY),
+    _TPMField("parentNameAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("parentName", TPM2B_NAME),
+    _TPMField("parentQualifiedName", TPM2B_NAME),
+    _TPMField("outsideInfo", TPM2B_DATA),
+)
+
+_define_sized_object(TPM2B_CREATION_DATA, "creationData", TPMS_CREATION_DATA)
+
+_define_sized_object(TPM2B_ECC_POINT, "point", TPMS_ECC_POINT)
+
+_define_sized_buffer(TPM2B_ENCRYPTED_SECRET, 512, "secret")
+
+_define_sized_buffer(TPM2B_EVENT, constants.TPM2_MAX.DIGEST_BUFFER)
+
+_define_sized_buffer(TPM2B_ID_OBJECT, 132, "credential")
+
+_define_sized_buffer(TPM2B_IV, 16)
+
+_define_sized_buffer(TPM2B_MAX_BUFFER, constants.TPM2_MAX.DIGEST_BUFFER)
+
+_define_sized_buffer(TPM2B_MAX_NV_BUFFER, constants.TPM2_MAX.NV_BUFFER_SIZE)
+
+TPMS_NV_PUBLIC._define_fields(
+    _TPMField("nvIndex", ctypes.c_uint32, public_type=constants.TPM2_RH),
+    _TPMField("nameAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("attributes", ctypes.c_uint32, public_type=constants.TPMA_NV),
+    _TPMField("authPolicy", TPM2B_DIGEST),
+    _TPMField("dataSize", ctypes.c_uint16),
+)
+
+_define_sized_object(TPM2B_NV_PUBLIC, "nvPublic", TPMS_NV_PUBLIC)
+
+_define_sized_buffer(TPM2B_PRIVATE, 1550)
+
+_define_sized_buffer(TPM2B_PRIVATE_KEY_RSA, 1280)
+
+_define_sized_buffer(TPM2B_PRIVATE_VENDOR_SPECIFIC, 1280)
+
+_define_sized_object(TPM2B_PUBLIC, "publicArea", TPMT_PUBLIC)
+
+_define_sized_buffer(TPM2B_SENSITIVE_DATA, 256)
+
+_define_sized_buffer(TPM2B_SYM_KEY, 32)
+
+TPMU_SENSITIVE_COMPOSITE._define_fields(
+    _TPMField("rsa", TPM2B_PRIVATE_KEY_RSA, selectors=(TPM2_ALG.RSA,)),
+    _TPMField("ecc", TPM2B_ECC_PARAMETER, selectors=(TPM2_ALG.ECC,)),
+    _TPMField("bits", TPM2B_SENSITIVE_DATA, selectors=(TPM2_ALG.KEYEDHASH,)),
+    _TPMField("sym", TPM2B_SYM_KEY, selectors=(TPM2_ALG.SYMCIPHER,)),
+    _TPMField("any", TPM2B_PRIVATE_VENDOR_SPECIFIC),
+)
+
+TPMT_SENSITIVE._define_fields(
+    _TPMField("sensitiveType", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("authValue", TPM2B_DIGEST),
+    _TPMField("seedValue", TPM2B_DIGEST),
+    _TPMField("sensitive", TPMU_SENSITIVE_COMPOSITE, selector_from="sensitiveType"),
+)
+
+_define_sized_object(TPM2B_SENSITIVE, "sensitiveArea", TPMT_SENSITIVE)
+
+TPMS_SENSITIVE_CREATE._define_fields(
+    _TPMField("userAuth", TPM2B_DIGEST),
+    _TPMField("data", TPM2B_SENSITIVE_DATA),
+)
+
+_define_sized_object(TPM2B_SENSITIVE_CREATE, "sensitive", TPMS_SENSITIVE_CREATE)
+
+_define_sized_buffer(TPM2B_TEMPLATE, 612)
+
+TPMS_AC_OUTPUT._define_fields(
+    _TPMField("tag", ctypes.c_uint32, public_type=constants.TPM_AT),
+    _TPMField("data", ctypes.c_uint32),
+)
+
+_define_tpml(TPML_AC_CAPABILITIES, "acCapabilities", TPMS_AC_OUTPUT, 128)
+
+_define_tpml(
+    TPML_ALG,
+    "algorithms",
+    ctypes.c_uint16,
+    constants.TPM2_MAX.ALG_LIST_SIZE,
+    constants.TPM2_ALG,
+)
+
+TPMS_ALG_PROPERTY._define_fields(
+    _TPMField("alg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("algProperties", ctypes.c_uint32, public_type=constants.TPMA_ALGORITHM),
+)
+
+_define_tpml(
+    TPML_ALG_PROPERTY,
+    "algProperties",
+    TPMS_ALG_PROPERTY,
+    constants.TPM2_MAX.CAP_ALGS,
+)
+
+_define_tpml(
+    TPML_CC,
+    "commandCodes",
+    ctypes.c_uint32,
+    constants.TPM2_MAX.CAP_CC,
+    constants.TPM2_CC,
+)
+
+_define_tpml(
+    TPML_CCA,
+    "commandAttributes",
+    ctypes.c_uint32,
+    constants.TPM2_MAX.CAP_CC,
+    constants.TPMA_CC,
+)
+
+_define_tpml(TPML_DIGEST, "digests", TPM2B_DIGEST, 8)
+
+TPMU_HA._define_fields(
+    _TPMField("sha", ctypes.c_uint8 * 20),
+    _TPMField("sha1", ctypes.c_uint8 * 20, selectors=(TPM2_ALG.SHA1,)),
+    _TPMField("sha256", ctypes.c_uint8 * 32, selectors=(TPM2_ALG.SHA256,)),
+    _TPMField("sha384", ctypes.c_uint8 * 48, selectors=(TPM2_ALG.SHA384,)),
+    _TPMField("sha512", ctypes.c_uint8 * 64, selectors=(TPM2_ALG.SHA512,)),
+    _TPMField("sm3_256", ctypes.c_uint8 * 32, selectors=(TPM2_ALG.SM3_256,)),
+)
+
+TPMT_HA._define_fields(
+    _TPMField("hashAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("digest", TPMU_HA, selector_from="hashAlg"),
+)
+
+_define_tpml(TPML_DIGEST_VALUES, "digests", TPMT_HA, 16)
+
+_define_tpml(
+    TPML_ECC_CURVE,
+    "eccCurves",
+    ctypes.c_uint16,
+    508,
+    constants.TPM2_ECC_CURVE,
+)
+
+_define_tpml(TPML_HANDLE, "handle", ctypes.c_uint32, 254, TPM2_HANDLE)
+
+_define_tpml(TPML_INTEL_PTT_PROPERTY, "property", ctypes.c_uint32, 256)
+
+TPMS_TAGGED_PCR_SELECT._define_fields(
+    _TPMField("tag", ctypes.c_uint32, public_type=constants.TPM2_PT_PCR),
+    _TPMField("sizeofSelect", ctypes.c_uint8),
+    _TPMField("pcrSelect", ctypes.c_uint8 * 4, length_from="sizeofSelect"),
+)
+
+_define_tpml(TPML_TAGGED_PCR_PROPERTY, "pcrProperty", TPMS_TAGGED_PCR_SELECT, 84)
+
+TPMS_TAGGED_PROPERTY._define_fields(
+    _TPMField("property", ctypes.c_uint32, public_type=constants.TPM2_PT),
+    _TPMField("value", ctypes.c_uint32),
+)
+
+_define_tpml(TPML_TAGGED_TPM_PROPERTY, "tpmProperty", TPMS_TAGGED_PROPERTY, 127)
+
+TPMS_ALGORITHM_DESCRIPTION._define_fields(
+    _TPMField("alg", ctypes.c_uint16),
+    _TPMField("algProperties", ctypes.c_uint32),
+)
+
+TPMS_ALGORITHM_DETAIL_ECC._define_fields(
+    _TPMField("curveID", ctypes.c_uint16, public_type=constants.TPM2_ECC_CURVE),
+    _TPMField("keySize", ctypes.c_uint16),
+    _TPMField("kdf", TPMT_KDF_SCHEME),
+    _TPMField("sign", TPMT_ECC_SCHEME),
+    _TPMField("p", TPM2B_ECC_PARAMETER),
+    _TPMField("a", TPM2B_ECC_PARAMETER),
+    _TPMField("b", TPM2B_ECC_PARAMETER),
+    _TPMField("gX", TPM2B_ECC_PARAMETER),
+    _TPMField("gY", TPM2B_ECC_PARAMETER),
+    _TPMField("n", TPM2B_ECC_PARAMETER),
+    _TPMField("h", TPM2B_ECC_PARAMETER),
+)
+
+TPMS_CERTIFY_INFO._define_fields(
+    _TPMField("name", TPM2B_NAME),
+    _TPMField("qualifiedName", TPM2B_NAME),
+)
+
+TPMS_CREATION_INFO._define_fields(
+    _TPMField("objectName", TPM2B_NAME),
+    _TPMField("creationHash", TPM2B_DIGEST),
+)
+
+TPMS_QUOTE_INFO._define_fields(
+    _TPMField("pcrSelect", TPML_PCR_SELECTION),
+    _TPMField("pcrDigest", TPM2B_DIGEST),
+)
+
+TPMS_COMMAND_AUDIT_INFO._define_fields(
+    _TPMField("auditCounter", ctypes.c_uint64),
+    _TPMField("digestAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("auditDigest", TPM2B_DIGEST),
+    _TPMField("commandDigest", TPM2B_DIGEST),
+)
+
+TPMS_SESSION_AUDIT_INFO._define_fields(
+    _TPMField("exclusiveSession", ctypes.c_uint8),
+    _TPMField("sessionDigest", TPM2B_DIGEST),
+)
+
+TPMS_CLOCK_INFO._define_fields(
+    _TPMField("clock", ctypes.c_uint64),
+    _TPMField("resetCount", ctypes.c_uint32),
+    _TPMField("restartCount", ctypes.c_uint32),
+    _TPMField("safe", ctypes.c_uint8),
+)
+
+TPMS_TIME_INFO._define_fields(
+    _TPMField("time", ctypes.c_uint64),
+    _TPMField("clockInfo", TPMS_CLOCK_INFO),
+)
+
+TPMS_TIME_ATTEST_INFO._define_fields(
+    _TPMField("time", TPMS_TIME_INFO),
+    _TPMField("firmwareVersion", ctypes.c_uint64),
+)
+
+TPMS_NV_CERTIFY_INFO._define_fields(
+    _TPMField("indexName", TPM2B_NAME),
+    _TPMField("offset", ctypes.c_uint16),
+    _TPMField("nvContents", TPM2B_MAX_NV_BUFFER),
+)
+
+TPMU_ATTEST._define_fields(
+    _TPMField(
+        "certify", TPMS_CERTIFY_INFO, selectors=(constants.TPM2_ST.ATTEST_CERTIFY,)
+    ),
+    _TPMField(
+        "creation", TPMS_CREATION_INFO, selectors=(constants.TPM2_ST.ATTEST_CREATION,)
+    ),
+    _TPMField("quote", TPMS_QUOTE_INFO, selectors=(constants.TPM2_ST.ATTEST_QUOTE,)),
+    _TPMField(
+        "commandAudit",
+        TPMS_COMMAND_AUDIT_INFO,
+        selectors=(constants.TPM2_ST.ATTEST_COMMAND_AUDIT,),
+    ),
+    _TPMField(
+        "sessionAudit",
+        TPMS_SESSION_AUDIT_INFO,
+        selectors=(constants.TPM2_ST.ATTEST_SESSION_AUDIT,),
+    ),
+    _TPMField(
+        "time", TPMS_TIME_ATTEST_INFO, selectors=(constants.TPM2_ST.ATTEST_TIME,)
+    ),
+    _TPMField("nv", TPMS_NV_CERTIFY_INFO, selectors=(constants.TPM2_ST.ATTEST_NV,)),
+)
+
+TPMS_ATTEST._define_fields(
+    _TPMField("magic", ctypes.c_uint32, public_type=constants.TPM2_GENERATED),
+    _TPMField("type", ctypes.c_uint16, public_type=constants.TPM2_ST),
+    _TPMField("qualifiedSigner", TPM2B_NAME),
+    _TPMField("extraData", TPM2B_DATA),
+    _TPMField("clockInfo", TPMS_CLOCK_INFO),
+    _TPMField("firmwareVersion", ctypes.c_uint64),
+    _TPMField("attested", TPMU_ATTEST, selector_from="type"),
+)
+
+TPMS_AUTH_COMMAND._define_fields(
+    _TPMField("sessionHandle", ctypes.c_uint32, public_type=TPM2_HANDLE),
+    _TPMField("nonce", TPM2B_DIGEST),
+    _TPMField("sessionAttributes", ctypes.c_uint8, public_type=constants.TPMA_SESSION),
+    _TPMField("hmac", TPM2B_DIGEST),
+)
+
+TPMS_AUTH_RESPONSE._define_fields(
+    _TPMField("nonce", TPM2B_DIGEST),
+    _TPMField("sessionAttributes", ctypes.c_uint8, public_type=constants.TPMA_SESSION),
+    _TPMField("hmac", TPM2B_DIGEST),
+)
+
+TPMS_TAGGED_POLICY._define_fields(
+    _TPMField("handle", ctypes.c_uint32, public_type=TPM2_HANDLE),
+    _TPMField("policyHash", TPMT_HA),
+)
+
+_define_tpml(TPML_TAGGED_POLICY, "policies", TPMS_TAGGED_POLICY, 14)
+
+TPMS_ACT_DATA._define_fields(
+    _TPMField("handle", ctypes.c_uint32, public_type=TPM2_HANDLE),
+    _TPMField("timeout", ctypes.c_uint32),
+    _TPMField("attributes", ctypes.c_uint32, public_type=constants.TPMA_ACT),
+)
+
+_define_tpml(TPML_ACT_DATA, "actData", TPMS_ACT_DATA, 84)
+
+_define_sized_buffer(TPM2B_MAX_CAP_BUFFER, constants.TPM2_MAX.CAP_BUFFER)
+
+TPMU_CAPABILITIES._define_fields(
+    _TPMField("algorithms", TPML_ALG_PROPERTY, selectors=(constants.TPM2_CAP.ALGS,)),
+    _TPMField("handles", TPML_HANDLE, selectors=(constants.TPM2_CAP.HANDLES,)),
+    _TPMField("command", TPML_CCA, selectors=(constants.TPM2_CAP.COMMANDS,)),
+    _TPMField("ppCommands", TPML_CC, selectors=(constants.TPM2_CAP.PP_COMMANDS,)),
+    _TPMField("auditCommands", TPML_CC, selectors=(constants.TPM2_CAP.AUDIT_COMMANDS,)),
+    _TPMField("assignedPCR", TPML_PCR_SELECTION, selectors=(constants.TPM2_CAP.PCRS,)),
+    _TPMField(
+        "tpmProperties",
+        TPML_TAGGED_TPM_PROPERTY,
+        selectors=(constants.TPM2_CAP.TPM_PROPERTIES,),
+    ),
+    _TPMField(
+        "pcrProperties",
+        TPML_TAGGED_PCR_PROPERTY,
+        selectors=(constants.TPM2_CAP.PCR_PROPERTIES,),
+    ),
+    _TPMField("eccCurves", TPML_ECC_CURVE, selectors=(constants.TPM2_CAP.ECC_CURVES,)),
+    _TPMField(
+        "authPolicies",
+        TPML_TAGGED_POLICY,
+        selectors=(constants.TPM2_CAP.AUTH_POLICIES,),
+    ),
+    _TPMField("actData", TPML_ACT_DATA, selectors=(constants.TPM2_CAP.ACT,)),
+    _TPMField(
+        "vendor", TPM2B_MAX_CAP_BUFFER, selectors=(constants.TPM2_CAP.VENDOR_PROPERTY,)
+    ),
+)
+
+TPMS_CAPABILITY_DATA._define_fields(
+    _TPMField("capability", ctypes.c_uint32, public_type=constants.TPM2_CAP),
+    _TPMField("data", TPMU_CAPABILITIES, selector_from="capability"),
+)
+
+TPMS_CONTEXT._define_fields(
+    _TPMField("sequence", ctypes.c_uint64),
+    _TPMField("savedHandle", ctypes.c_uint32, public_type=TPM2_HANDLE),
+    _TPMField("hierarchy", ctypes.c_uint32, public_type=constants.TPM2_RH),
+    _TPMField("contextBlob", TPM2B_CONTEXT_DATA),
+)
+
+TPMS_CONTEXT_DATA._define_fields(
+    _TPMField("integrity", TPM2B_DIGEST),
+    _TPMField("encrypted", TPM2B_CONTEXT_SENSITIVE),
+)
+
+TPMS_ID_OBJECT._define_fields(
+    _TPMField("integrityHMAC", TPM2B_DIGEST),
+    _TPMField("encIdentity", TPM2B_DIGEST),
+)
+
+TPMS_NV_PIN_COUNTER_PARAMETERS._define_fields(
+    _TPMField("pinCount", ctypes.c_uint32),
+    _TPMField("pinLimit", ctypes.c_uint32),
+)
+
+TPMS_PCR_SELECT._define_fields(
+    _TPMField("sizeofSelect", ctypes.c_uint8),
+    _TPMField("pcrSelect", ctypes.c_uint8 * 4, length_from="sizeofSelect"),
+)
+
+TPMS_SIGNATURE_ECC._define_fields(
+    _TPMField("hash", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("signatureR", TPM2B_ECC_PARAMETER),
+    _TPMField("signatureS", TPM2B_ECC_PARAMETER),
+)
+
+TPMS_SIGNATURE_RSA._define_fields(
+    _TPMField("hash", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("sig", TPM2B_PUBLIC_KEY_RSA),
+)
+
+_define_ticket(TPMT_TK_CREATION)
+
+_define_sized_buffer(TPM2B_AUTH, 64)
+
+_define_sized_buffer(TPM2B_NONCE, 64)
+
+TPMT_RSA_DECRYPT._define_fields(
+    _TPMField("scheme", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField(
+        "details",
+        TPMU_ASYM_SCHEME,
+        selector_from="scheme",
+        empty_selectors=(TPM2_ALG.ERROR,),
+    ),
+)
+
+_define_ticket(TPMT_TK_HASHCHECK)
+
+TPMU_SIG_SCHEME._define_fields(
+    _TPMField("rsassa", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.RSASSA,)),
+    _TPMField("rsapss", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.RSAPSS,)),
+    _TPMField("ecdsa", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.ECDSA,)),
+    _TPMField("ecdaa", TPMS_SCHEME_ECDAA, selectors=(TPM2_ALG.ECDAA,)),
+    _TPMField("sm2", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.SM2,)),
+    _TPMField("ecschnorr", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.ECSCHNORR,)),
+    _TPMField("hmac", TPMS_SCHEME_HASH, selectors=(TPM2_ALG.HMAC,)),
+    _TPMField("any", TPMS_SCHEME_HASH),
+    _TPMField("null", TPMS_EMPTY, selectors=(TPM2_ALG.NULL,)),
+)
+
+TPMT_SIG_SCHEME._define_fields(
+    _TPMField("scheme", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("details", TPMU_SIG_SCHEME, selector_from="scheme"),
+)
+
+TPMU_SIGNATURE._define_fields(
+    _TPMField("rsassa", TPMS_SIGNATURE_RSA, selectors=(TPM2_ALG.RSASSA,)),
+    _TPMField("rsapss", TPMS_SIGNATURE_RSA, selectors=(TPM2_ALG.RSAPSS,)),
+    _TPMField("ecdsa", TPMS_SIGNATURE_ECC, selectors=(TPM2_ALG.ECDSA,)),
+    _TPMField("ecdaa", TPMS_SIGNATURE_ECC, selectors=(TPM2_ALG.ECDAA,)),
+    _TPMField("sm2", TPMS_SIGNATURE_ECC, selectors=(TPM2_ALG.SM2,)),
+    _TPMField("ecschnorr", TPMS_SIGNATURE_ECC, selectors=(TPM2_ALG.ECSCHNORR,)),
+    _TPMField("hmac", TPMT_HA, selectors=(TPM2_ALG.HMAC,)),
+    _TPMField("any", TPMS_SCHEME_HASH),
+    _TPMField("null", TPMS_EMPTY, selectors=(TPM2_ALG.NULL,)),
+)
+
+TPMT_SIGNATURE._define_fields(
+    _TPMField("sigAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("signature", TPMU_SIGNATURE, selector_from="sigAlg"),
+)
+
+_define_ticket(TPMT_TK_VERIFIED)
+
+_define_sized_buffer(TPM2B_TIMEOUT, 64)
+
+_define_ticket(TPMT_TK_AUTH)
+
+_define_sized_buffer(TPM2B_OPERAND, 64)
+
+_define_hash_scheme(TPMS_SIG_SCHEME_RSASSA)
+
+_define_hash_scheme(TPMS_SIG_SCHEME_RSAPSS)
+
+_define_hash_scheme(TPMS_SIG_SCHEME_ECDSA)
+
+_define_hash_scheme(TPMS_SIG_SCHEME_SM2)
+
+_define_hash_scheme(TPMS_SIG_SCHEME_ECSCHNORR)
+
+TPMS_SIG_SCHEME_ECDAA._define_fields(
+    _TPMField("hashAlg", ctypes.c_uint16),
+    _TPMField("count", ctypes.c_uint16),
+)
+
+_define_hash_scheme(TPMS_SCHEME_HMAC)
+
+TSS2_OBJECT._define_fields(
+    _TPMField("handle", ctypes.c_uint32, public_type=constants.ESYS_TR),
+)
+
+TSS2_POLICY_PCR_SELECTIONS._define_fields(
+    _TPMField(
+        "pcr_select",
+        TPMS_PCR_SELECT,
+        selectors=(constants.TSS2_POLICY_PCR_SELECTOR.PCR_SELECT,),
+    ),
+    _TPMField(
+        "pcr_selection",
+        TPML_PCR_SELECTION,
+        selectors=(constants.TSS2_POLICY_PCR_SELECTOR.PCR_SELECTION,),
+    ),
+)
+
+TSS2_POLICY_PCR_SELECTION._define_fields(
+    _TPMField("type", ctypes.c_int32, public_type=constants.TSS2_POLICY_PCR_SELECTOR),
+    _TPMField("selections", TSS2_POLICY_PCR_SELECTIONS),
+)
+
+_define_sized_buffer(TPM2B_DERIVE, 68)
+
+TPMS_PCRVALUE._define_fields(
+    _TPMField("pcr", ctypes.c_uint32),
+    _TPMField("hashAlg", ctypes.c_uint16, public_type=constants.TPM2_ALG),
+    _TPMField("digest", TPMU_HA, selector_from="hashAlg"),
+)
+
+_define_tpml(TPML_PCRVALUES, "pcrs", TPMS_PCRVALUE, 512)
+
+TPMS_NV_DIGEST_CERTIFY_INFO._define_fields(
+    _TPMField("indexName", TPM2B_NAME),
+    _TPMField("nvDigest", TPM2B_DIGEST),
+)
+
+TPMU_ENCRYPTED_SECRET._define_fields(
+    _TPMField("ecc", ctypes.c_uint8 * 260),
+    _TPMField("rsa", ctypes.c_uint8 * 512),
+    _TPMField("symmetric", ctypes.c_uint8 * 66),
+    _TPMField("keyedHash", ctypes.c_uint8 * 66),
+)
+
+TPMU_NAME._define_fields(
+    _TPMField("digest", TPMT_HA),
+    _TPMField("handle", ctypes.c_uint32, public_type=TPM2_HANDLE),
+)
+
+TPMU_SENSITIVE_CREATE._define_fields(
+    _TPMField("create", ctypes.c_uint8 * 256),
+    _TPMField("derive", TPMS_DERIVE),
+)

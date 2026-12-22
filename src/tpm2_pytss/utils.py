@@ -20,8 +20,10 @@ from .constants import (
     TPM2_PT_NV,
     TPM2_ECC,
     TPM2_PT,
+    TPM2_RC,
     TPM2_RH,
 )
+from .internal.utils import _TPM2_TOOLS_MAGIC, _TPM2_TOOLS_VERSION
 from .internal.templates import ek_template
 from .TSS2_Exception import TSS2_Exception
 from cryptography.hazmat.primitives import constant_time as ct
@@ -92,7 +94,9 @@ def credential_to_tools(
     data = bytearray()
 
     # Add the header, consisting of the magic and the version.
-    data.extend(int(0xBADCC0DE).to_bytes(4, "big") + int(1).to_bytes(4, "big"))
+    data.extend(
+        _TPM2_TOOLS_MAGIC.to_bytes(4, "big") + _TPM2_TOOLS_VERSION.to_bytes(4, "big")
+    )
 
     if isinstance(id_object, bytes):
         id_object = TPM2B_ID_OBJECT(id_object)
@@ -119,11 +123,13 @@ def tools_to_credential(
         A tuple of (TPM2B_ID_OBJECT, TPM2B_ENCRYPTED_SECRET)
     """
     magic = int.from_bytes(credential_blob[0:4], byteorder="big")
-    if magic != 0xBADCC0DE:
-        raise ValueError(f"bad magic, expected 0xBADCC0DE, got 0x{magic:X}")
+    if magic != _TPM2_TOOLS_MAGIC:
+        raise ValueError(
+            f"bad magic, expected 0x{_TPM2_TOOLS_MAGIC:X}, got 0x{magic:X}"
+        )
     version = int.from_bytes(credential_blob[4:8], byteorder="big")
-    if version != 1:
-        raise ValueError(f"bad version, expected 1, got {version}")
+    if version != _TPM2_TOOLS_VERSION:
+        raise ValueError(f"bad version, expected {_TPM2_TOOLS_VERSION}, got {version}")
 
     id_object, id_object_len = TPM2B_ID_OBJECT.unmarshal(credential_blob[8:])
     encrypted_secret, _ = TPM2B_ENCRYPTED_SECRET.unmarshal(
@@ -372,7 +378,7 @@ class NVReadEK:
                 index, session1=self._session2, session2=self._session3
             )
         except TSS2_Exception as e:
-            if e.rc == 0x18B:
+            if e.rc == TPM2_RC.HANDLE + TPM2_RC.RC1:
                 raise NoSuchIndex(index)
             else:
                 raise e

@@ -4,8 +4,6 @@
 
 """Interface to make TPM info dict structure more accessible via dot notation."""
 
-from collections import defaultdict
-
 
 class Traversable:
     """Attributes are traversable recursively."""
@@ -95,21 +93,16 @@ class Capabilities(Traversable):
         attr = attr.replace("_", "-")
         cap_data = self._get_cap_data(attr)
 
-        cap = defaultdict(
-            lambda: cap_data,
-            {
-                "algorithms": NamedKVPList(
-                    cap_data, "alg", "algProperties", value_class=globals()["BasicDict"]
-                ),
-                "properties-fixed": NamedKVPList(cap_data, "property", "value"),
-                "properties-variable": NamedKVPList(cap_data, "property", "value"),
-                "commands": None,  # TODO by command index?
-                "pcrs": NamedKVPList(cap_data, "hash", "pcrSelect"),
-                "pcr-properties": NamedKVPList(cap_data, "tag", "pcrSelect"),
-            },
-        )[attr]
-
-        return cap
+        return {
+            "algorithms": NamedKVPList(
+                cap_data, "alg", "algProperties", value_class=BasicDict
+            ),
+            "properties-fixed": NamedKVPList(cap_data, "property", "value"),
+            "properties-variable": NamedKVPList(cap_data, "property", "value"),
+            "commands": None,  # TODO by command index?
+            "pcrs": NamedKVPList(cap_data, "hash", "pcrSelect"),
+            "pcr-properties": NamedKVPList(cap_data, "tag", "pcrSelect"),
+        }.get(attr, cap_data)
 
     def __dir__(self):
         return [item["description"] for item in self.data]
@@ -135,14 +128,10 @@ class FapiInfo(Traversable):
 
     def __getattr__(self, attr):
         item_data = self.data[attr]
-
-        return defaultdict(
-            lambda: item_data,
-            {
-                "fapi_config": BasicDict(item_data),
-                "capabilities": Capabilities(item_data),
-            },
-        )[attr]
+        return {
+            "fapi_config": BasicDict(item_data),
+            "capabilities": Capabilities(item_data),
+        }.get(attr, item_data)
 
     @property
     def vendor_string(self):
@@ -164,22 +153,16 @@ class FapiInfo(Traversable):
     @property
     def firmware_version(self):
         """Get the TPM Firmware Version (formatted according to vendor conventions)."""
-        key = f"{self.manufacturer}.{self.vendor_string}"
         ver1 = self.capabilities.properties_fixed.firmware_version_1
         ver2 = self.capabilities.properties_fixed.firmware_version_2
-
-        return defaultdict(
-            lambda: f"{ver1:x}.{ver2:x}", {"IBM.SW TPM": f"{ver1:x}.{ver2:x}"}
-        )[key]
+        return f"{ver1:x}.{ver2:x}"
 
     @property
     def spec_revision(self):
         """Get the TPM Specification Revision."""
         rev = self.capabilities.properties_fixed.ps_revision
         # Add '.' after first digit
-        rev = f"{rev // 100}.{rev % 100}"
-
-        return rev
+        return f"{rev // 100}.{rev % 100}"
 
     def __dir__(self):
         return self.data.keys()

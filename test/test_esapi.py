@@ -3,11 +3,9 @@
 
 import unittest
 import gc
-import pytest
 
 from tpm2_pytss import *
 from .TSS2_BaseTest import TSS2_EsapiTest
-from tpm2_pytss.internal.utils import _lib_version_atleast
 
 
 class TestEsys(TSS2_EsapiTest):
@@ -1431,10 +1429,6 @@ class TestEsys(TSS2_EsapiTest):
         with self.assertRaises(TypeError):
             self.ectx.hmac(primaryHandle, inData, TPM2_ALG.SHA256, session3=45.6)
 
-    @pytest.mark.skipif(
-        not _lib_version_atleast("tss2-esapi", "4.0.0"),
-        reason="Attached Components not supported prior to tss v4",
-    )
     def test_mac(self):
 
         attrs = (
@@ -1448,12 +1442,6 @@ class TestEsys(TSS2_EsapiTest):
         inSensitive = TPM2B_SENSITIVE_CREATE(TPMS_SENSITIVE_CREATE())
 
         primaryHandle = self.ectx.create_primary(inSensitive, inPublic)[0]
-
-        # Test for tss v < 3.2.0-167-gc17e3989
-        if not _lib_version_atleast("tss2-esapi", "4.0.0"):
-            with self.assertRaises(NotImplementedError):
-                self.ectx.mac(primaryHandle, b"1234", TPM2_ALG.SHA256)
-            return
 
         # Test bytes
         mac = self.ectx.mac(primaryHandle, b"1234", TPM2_ALG.SHA256)
@@ -1822,27 +1810,15 @@ class TestEsys(TSS2_EsapiTest):
                 TPM2_CAP.COMMANDS, TPM2_CC.FIRST, TPM2_MAX.CAP_CC, session3="baz"
             )
 
-    @pytest.mark.skipif(
-        not _lib_version_atleast("tss2-esapi", "4.0.0"),
-        reason="Attached Components not supported prior to tss v4",
-    )
     def test_ac_get_capability(self):
         with self.assertRaisesRegex(TSS2_Exception, "command code not supported"):
             self.ectx.ac_get_capability(ESYS_TR.NONE, TPM_AT.ANY, 0)
 
-    @pytest.mark.skipif(
-        not _lib_version_atleast("tss2-esapi", "4.0.0"),
-        reason="Attached Components not supported prior to tss v4",
-    )
     def test_ac_send(self):
         inData = TPM2B_MAX_BUFFER(b"this is data to encrypt")
         with self.assertRaisesRegex(TSS2_Exception, "command code not supported"):
             self.ectx.ac_send(ESYS_TR.NONE, ESYS_TR.NONE, ESYS_TR.NONE, inData)
 
-    @pytest.mark.skipif(
-        not _lib_version_atleast("tss2-esapi", "4.0.0"),
-        reason="Attached Components not supported prior to tss v4",
-    )
     def test_policy_ac_send_select(self):
         with self.assertRaisesRegex(TSS2_Exception, "command code not supported"):
             self.ectx.policy_ac_send_select(
@@ -2462,17 +2438,14 @@ class TestEsys(TSS2_EsapiTest):
         # TPM Supports it
         if TPM2_CC.Vendor_TCG_Test in capdata.data.command:
             self.ectx.vendor_tcg_test(b"random data")
-
-            in_cdata = TPM2B_DATA(b"other bytes")._cdata
-            self.ectx.vendor_tcg_test(in_cdata)
+            self.ectx.vendor_tcg_test(TPM2B_DATA(b"other bytes"))
         # TPM Does not Support it
         else:
             with self.assertRaises(TSS2_Exception):
                 self.ectx.vendor_tcg_test(b"random data")
 
-            in_cdata = TPM2B_DATA(b"other bytes")._cdata
             with self.assertRaises(TSS2_Exception):
-                self.ectx.vendor_tcg_test(in_cdata)
+                self.ectx.vendor_tcg_test(TPM2B_DATA(b"other bytes"))
 
         with self.assertRaises(TypeError):
             self.ectx.vendor_tcg_test(None)
@@ -4799,17 +4772,13 @@ class TestEsys(TSS2_EsapiTest):
             tcti.close()
 
         ectx = ESAPI(self.tpm.tcti_name_conf)
-        self.assertTrue(ectx._did_load_tcti)
-        self.assertTrue(ectx._ctx)
-        self.assertTrue(ectx._ctx_pp)
+        self.assertFalse(ectx.is_closed())
         self.assertEqual(ectx.tcti.name_conf, self.tpm.tcti_name_conf)
         ectx.close()
-        self.assertFalse(ectx._ctx)
-        self.assertFalse(ectx._ctx_pp)
+        self.assertTrue(ectx.is_closed())
         self.assertEqual(ectx.tcti, None)
         ectx.close()
-        self.assertFalse(ectx._ctx)
-        self.assertFalse(ectx._ctx_pp)
+        self.assertTrue(ectx.is_closed())
         self.assertEqual(ectx.tcti, None)
 
     def test_TPMS_CONTEXT_to_tools(self):
@@ -4874,9 +4843,6 @@ class TestEsys(TSS2_EsapiTest):
             ESYS_TR.parts_to_blob(0x80000000, public)
 
     def test_certify_x509(self):
-        if not _lib_version_atleast("tss2-esys", "3.1.0"):
-            self.skipTest("certify_x509 not supported by tss2-esys")
-
         object_template = TPM2B_PUBLIC.parse(
             "rsa2048:rsapss:null",
             TPMA_OBJECT.DEFAULT_TPM2_TOOLS_CREATE_ATTRS ^ TPMA_OBJECT.DECRYPT,
@@ -4937,8 +4903,6 @@ class TestEsys(TSS2_EsapiTest):
             )
 
     def test_act_set_timeout(self):
-        if not _lib_version_atleast("tss2-esys", "3.1.0"):
-            self.skipTest("act_set_timeout not supported by tss2-esys")
         self.skipIfCommandNotSupported(TPM2_CC.ACT_SetTimeout)
 
         self.ectx.act_set_timeout(ESYS_TR.RH_ACT_0, 1337)

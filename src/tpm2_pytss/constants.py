@@ -1,21 +1,29 @@
 # SPDX-License-Identifier: BSD-2
-""" This module contains all the constant values from the following TCG specifications:
+"""This module contains all the constant values from the following TCG specifications:
 
 - https://trustedcomputinggroup.org/resource/tpm-library-specification/. See Part 2 "Structures".
 - https://trustedcomputinggroup.org/resource/tss-overview-common-structures-specification
 
 Along with helpers to go from string values to constants and constant values to string values.
 """
-from ._libtpm2_pytss import lib, ffi
-from .internal.utils import (
-    _CLASS_INT_ATTRS_from_string,
-    _chkrc,
-)
+
+from .internal.utils import _CLASS_INT_ATTRS_from_string
+import ctypes
 import weakref
 
 
 class TPM_INT_MU:
     """Mixin class for marshaling/unmarshaling int types."""
+
+    @classmethod
+    def _get_wire_layout(cls):
+        try:
+            ctype = cls._ctype_
+        except AttributeError:
+            raise RuntimeError(
+                f"No marshal function found for {cls.__name__}"
+            ) from None
+        return ctypes.sizeof(ctype), ctype(-1).value == -1
 
     def marshal(self):
         """Marshal instance into bytes.
@@ -24,22 +32,8 @@ class TPM_INT_MU:
             Returns the marshaled type as bytes.
         """
 
-        # use an alias name if set over the classname
-        name = getattr(self, "_alias_name", self.__class__.__name__)
-        mfunc = getattr(lib, f"Tss2_MU_{name}_Marshal", None)
-        if mfunc is None:
-            # default to scalar routines
-            size = ffi.sizeof(f"{name}") * 8
-            mfunc = getattr(lib, f"Tss2_MU_UINT{size}_Marshal", None)
-            if mfunc is None:
-                raise RuntimeError(
-                    f"No marshal function found for {self.__class__.__name__}"
-                )
-        size = ffi.sizeof(f"{name}")
-        offset = ffi.new("size_t *")
-        buf = ffi.new(f"uint8_t[{size}]")
-        _chkrc(mfunc(int(self), buf, size, offset))
-        return bytes(buf[0 : offset[0]])
+        size, signed = type(self)._get_wire_layout()
+        return int(self).to_bytes(size, byteorder="big", signed=signed)
 
     @classmethod
     def unmarshal(cls, buf):
@@ -52,20 +46,14 @@ class TPM_INT_MU:
             Returns an instance of the current type and the number of bytes consumed.
         """
 
-        # use an alias name if set over the classname
-        name = getattr(cls, "_alias_name", cls.__name__)
-        umfunc = getattr(lib, f"Tss2_MU_{name}_Unmarshal", None)
-        if umfunc is None:
-            # default to scalar routines
-            size = ffi.sizeof(f"{name}") * 8
-            umfunc = getattr(lib, f"Tss2_MU_UINT{size}_Unmarshal", None)
-            if umfunc is None:
-                raise RuntimeError(f"No unmarshal function found for {cls.__name__}")
+        size, signed = cls._get_wire_layout()
+        view = memoryview(buf)
+        if view.nbytes < size:
+            from .TSS2_Exception import TSS2_Exception
 
-        cdata = ffi.new(f"{name} *")
-        offset = ffi.new("size_t *")
-        _chkrc(umfunc(buf, len(buf), offset, cdata))
-        return (cls(cdata[0]), offset[0])
+            raise TSS2_Exception(TSS2_RC.MU_RC_INSUFFICIENT_BUFFER)
+        value = int.from_bytes(view[:size], byteorder="big", signed=signed)
+        return cls(value), size
 
 
 class TPM_FRIENDLY_ITER(type):
@@ -166,7 +154,7 @@ class TPM_FRIENDLY_INT(int, TPM_INT_MU, metaclass=TPM_FRIENDLY_ITER):
         m = None
         items = vars(cls).items()
         for k, v in items:
-            if v == value and (m is None or len(k) < len(m)):
+            if not k.startswith("_") and v == value and (m is None or len(k) < len(m)):
                 m = k
 
         if m is None:
@@ -184,7 +172,7 @@ class TPM_FRIENDLY_INT(int, TPM_INT_MU, metaclass=TPM_FRIENDLY_ITER):
             str(ESYS_TR.PCR2) -> 'pcr2'
         """
         for k, v in vars(self.__class__).items():
-            if int(self) == v:
+            if not k.startswith("_") and int(self) == v:
                 return k.lower()
         return str(int(self))
 
@@ -403,6 +391,7 @@ class TPM2_MAX(TPM_FRIENDLY_INT):
     PCRS = 32
     ALG_LIST_SIZE = 128
     CAP_CC = 256
+    CAP_ALGS = 127
     CAP_BUFFER = 1024
     CONTEXT_SIZE = 5120
 
@@ -415,6 +404,8 @@ class ESYS_TR(TPM_FRIENDLY_INT):
 
     Can be used as a context manager to flush transient and session handles.
     """
+
+    _ctype_ = ctypes.c_uint32
 
     NONE = 0xFFF
     PASSWORD = 0x0FF
@@ -589,6 +580,8 @@ class ESYS_TR(TPM_FRIENDLY_INT):
 
 
 class TPM2_RH(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     FIRST = 0x40000000
     SRK = 0x40000000
     OWNER = 0x40000001
@@ -632,7 +625,8 @@ class TPM2_RH(TPM_FRIENDLY_INT):
 
 
 class TPM2_ALG(TPM_FRIENDLY_INT):
-    _alias_name = "TPM2_ALG_ID"
+    _ctype_ = ctypes.c_uint16
+
     ERROR = 0x0000
     RSA = 0x0001
     TDES = 0x0003
@@ -703,10 +697,12 @@ class TPM2_ECC(TPM_FRIENDLY_INT):
 
 
 class TPM2_ECC_CURVE(TPM2_ECC):
-    pass
+    _ctype_ = ctypes.c_uint16
 
 
 class TPM2_CC(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     NV_UndefineSpaceSpecial = 0x0000011F
     FIRST = 0x0000011F
     EvictControl = 0x00000120
@@ -836,6 +832,8 @@ class TPM2_CC(TPM_FRIENDLY_INT):
 
 
 class TPM2_SPEC(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     FAMILY = 0x322E3000
     LEVEL = 00
     VERSION = 159
@@ -844,15 +842,21 @@ class TPM2_SPEC(TPM_FRIENDLY_INT):
 
 
 class TPM2_GENERATED(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     VALUE = 0xFF544347
 
 
 class TPM_BASE_RC(TPM_FRIENDLY_INT):
     def decode(self):
-        return ffi.string(lib.Tss2_RC_Decode(self)).decode()
+        from .internal.rcdecode import decode_rc
+
+        return decode_rc(self)
 
 
 class TPM2_RC(TPM_BASE_RC):
+    _ctype_ = ctypes.c_uint32
+
     SUCCESS = 0x000
     BAD_TAG = 0x01E
     VER1 = 0x100
@@ -918,6 +922,7 @@ class TPM2_RC(TPM_BASE_RC):
     POLICY_FAIL = FMT1 + 0x01D
     INTEGRITY = FMT1 + 0x01F
     TICKET = FMT1 + 0x020
+    RESERVED_BITS = FMT1 + 0x021
     BAD_AUTH = FMT1 + 0x022
     EXPIRED = FMT1 + 0x023
     POLICY_CC = FMT1 + 0x024
@@ -978,7 +983,10 @@ class TPM2_RC(TPM_BASE_RC):
 
 
 class TSS2_RC(TPM_BASE_RC):
+    _ctype_ = ctypes.c_uint32
+
     RC_LAYER_SHIFT = 16
+    RC_ERROR_MASK = (1 << RC_LAYER_SHIFT) - 1
     RC_LAYER_MASK = 0xFF << RC_LAYER_SHIFT
     TPM_RC_LAYER = 0 << RC_LAYER_SHIFT
     FEATURE_RC_LAYER = 6 << RC_LAYER_SHIFT
@@ -1161,6 +1169,8 @@ class TSS2_RC(TPM_BASE_RC):
 
 
 class TPM2_EO(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint16
+
     EQ = 0x0000
     NEQ = 0x0001
     SIGNED_GT = 0x0002
@@ -1176,6 +1186,8 @@ class TPM2_EO(TPM_FRIENDLY_INT):
 
 
 class TPM2_ST(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint16
+
     RSP_COMMAND = 0x00C4
     NULL = 0x8000
     NO_SESSIONS = 0x8001
@@ -1196,17 +1208,23 @@ class TPM2_ST(TPM_FRIENDLY_INT):
 
 
 class TPM2_SU(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint16
+
     CLEAR = 0x0000
     STATE = 0x0001
 
 
 class TPM2_SE(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint8
+
     HMAC = 0x00
     POLICY = 0x01
     TRIAL = 0x03
 
 
 class TPM2_CAP(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     FIRST = 0x00000000
     ALGS = 0x00000000
     HANDLES = 0x00000001
@@ -1224,11 +1242,15 @@ class TPM2_CAP(TPM_FRIENDLY_INT):
 
 
 class TPMI_YES_NO(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint8
+
     YES = 1
     NO = 0
 
 
 class TPM_AT(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     ANY = 0x00000000
     ERROR = 0x00000001
     PV1 = 0x00000002
@@ -1236,6 +1258,8 @@ class TPM_AT(TPM_FRIENDLY_INT):
 
 
 class TPM2_PT(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     NONE = 0x00000000
     GROUP = 0x00000100
     FIXED = GROUP * 1
@@ -1328,6 +1352,8 @@ class TPM2_PT_AUDIT(TPM_FRIENDLY_INT):
 
 
 class TPM2_PT_PCR(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     FIRST = 0x00000000
     SAVE = 0x00000000
     EXTEND_L0 = 0x00000001
@@ -1350,6 +1376,8 @@ class TPM2_PT_PCR(TPM_FRIENDLY_INT):
 
 
 class TPM2_PS(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     MAIN = 0x00000000
     PC = 0x00000001
     PDA = 0x00000002
@@ -1369,6 +1397,8 @@ class TPM2_PS(TPM_FRIENDLY_INT):
 
 
 class TPM2_HT(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint8
+
     PCR = 0x00
     NV_INDEX = 0x01
     HMAC_SESSION = 0x02
@@ -1381,6 +1411,8 @@ class TPM2_HT(TPM_FRIENDLY_INT):
 
 
 class TPMA_SESSION(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint8
+
     CONTINUESESSION = 0x00000001
     AUDITEXCLUSIVE = 0x00000002
     AUDITRESET = 0x00000004
@@ -1390,6 +1422,8 @@ class TPMA_SESSION(TPMA_FRIENDLY_INTLIST):
 
 
 class TPMA_LOCALITY(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint8
+
     ZERO = 0x00000001
     ONE = 0x00000002
     TWO = 0x00000004
@@ -1445,6 +1479,8 @@ class TPMA_LOCALITY(TPMA_FRIENDLY_INTLIST):
 
 
 class TPM2_NT(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint8
+
     ORDINARY = 0x0
     COUNTER = 0x1
     BITS = 0x2
@@ -1467,6 +1503,8 @@ class TPM2_HR(TPM_FRIENDLY_INT):
 
 
 class TPM2_HC(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     HR_HANDLE_MASK = 0x00FFFFFF
     HR_RANGE_MASK = 0xFF000000
     HR_SHIFT = 24
@@ -1512,10 +1550,11 @@ class TPM2_CLOCK(TPM_FRIENDLY_INT):
 
 
 class TPM2_CLOCK_ADJUST(TPM2_CLOCK):
-    pass
+    _ctype_ = ctypes.c_int8
 
 
 class TPMA_NV(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint32
 
     _FIXUP_MAP = {"NODA": "NO_DA"}
 
@@ -1552,6 +1591,8 @@ class TPMA_NV(TPMA_FRIENDLY_INTLIST):
 
 
 class TPMA_CC(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint32
+
     COMMANDINDEX_MASK = 0x0000FFFF
     COMMANDINDEX_SHIFT = 0
     RESERVED1_MASK = 0x003F0000
@@ -1582,6 +1623,8 @@ class TPMA_CC(TPMA_FRIENDLY_INTLIST):
 
 
 class TPMA_OBJECT(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint32
+
     FIXEDTPM = 0x00000002
     STCLEAR = 0x00000004
     FIXEDPARENT = 0x00000010
@@ -1622,6 +1665,8 @@ class TPMA_OBJECT(TPMA_FRIENDLY_INTLIST):
 
 
 class TPMA_ALGORITHM(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     ASYMMETRIC = 0x00000001
     SYMMETRIC = 0x00000002
     HASH = 0x00000004
@@ -1633,6 +1678,8 @@ class TPMA_ALGORITHM(TPM_FRIENDLY_INT):
 
 
 class TPMA_PERMANENT(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint32
+
     OWNERAUTHSET = 0x00000001
     ENDORSEMENTAUTHSET = 0x00000002
     LOCKOUTAUTHSET = 0x00000004
@@ -1653,17 +1700,23 @@ class TPMA_STARTUP(TPMA_FRIENDLY_INTLIST):
 
 
 class TPMA_MEMORY(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_uint32
+
     SHAREDRAM = 0x00000001
     SHAREDNV = 0x00000002
     OBJECTCOPIEDTORAM = 0x00000004
 
 
 class TPMA_MODES(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint32
+
     FIPS_140_2 = 0x00000001
     RESERVED1_MASK = 0xFFFFFFFE
 
 
 class TPMA_X509_KEY_USAGE(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint32
+
     DECIPHER_ONLY = 0x00800000
     ENCIPHER_ONLY = 0x01000000
     CRLSIGN = 0x02000000
@@ -1676,6 +1729,8 @@ class TPMA_X509_KEY_USAGE(TPMA_FRIENDLY_INTLIST):
 
 
 class TPMA_ACT(TPMA_FRIENDLY_INTLIST):
+    _ctype_ = ctypes.c_uint32
+
     SIGNALED = 0x00000000
     PRESERVESIGNALED = 0x00000001
 
@@ -1691,9 +1746,34 @@ class FAPI_ESYSBLOB(TPM_FRIENDLY_INT):
 
 
 class TSS2_POLICY_PCR_SELECTOR(TPM_FRIENDLY_INT):
+    _ctype_ = ctypes.c_int32
+
     PCR_SELECT = 0
     PCR_SELECTION = 1
 
 
 # Max value for INT32
 TPM2_MAX_EXPIRATION = -0x7FFFFFFF
+
+
+class _Constants:
+    """Flat spellings retained for compatibility with the former ``lib`` object."""
+
+    TPM2_RC_SUCCESS = 0
+    TPM2_MAX_CAP_ALGS = 127
+    TPM2_MAX_CAP_CC = TPM2_MAX.CAP_CC
+    TSS2_TCTI_RC_NOT_IMPLEMENTED = TSS2_RC.TCTI_RC_NOT_IMPLEMENTED
+
+    def __getattr__(self, name):
+        for prefix, owner in (
+            ("TPM2_ALG_", TPM2_ALG),
+            ("TPM2_ECC_", TPM2_ECC),
+            ("TPM2_RH_", TPM2_RH),
+            ("TPMA_OBJECT_", TPMA_OBJECT),
+        ):
+            if name.startswith(prefix):
+                return int(getattr(owner, name[len(prefix) :]))
+        raise AttributeError(name)
+
+
+lib = _Constants()

@@ -1,54 +1,50 @@
 # SPDX-License-Identifier: BSD-2
 
 from .types import *
+from .internal.esapi import _ESAPI
 from .constants import *
 from .internal.utils import (
-    _chkrc,
-    _get_dptr,
     _check_friendly_int,
-    _fixup_classname,
-    _lib_version_atleast,
 )
 from .TCTI import TCTI
 from .TCTILdr import TCTILdr
+from .TSS2_Exception import TSS2_Exception
 
+import struct
 from typing import List, Optional, Tuple, Union
 
-# Work around this FAPI dependency if FAPI is not present with the constant value
-_fapi_installed_ = _lib_version_atleast("tss2-fapi", "3.0.0")
-_DEFAULT_LOAD_BLOB_SELECTOR = FAPI_ESYSBLOB.CONTEXTLOAD if _fapi_installed_ else 1
+_DEFAULT_LOAD_BLOB_SELECTOR = FAPI_ESYSBLOB.CONTEXTLOAD
 
 
-def _get_cdata(value, expected, varname, allow_none=False, *args, **kwargs):
+def _unsupported(command):
+    raise NotImplementedError(f"{command} is not implemented by the Python ESAPI")
+
+
+def _require_result(result, command):
+    if result is None:
+        _unsupported(command)
+
+
+def _get_value(value, expected, varname, allow_none=False, *args, **kwargs):
     tname = expected.__name__
 
     if value is None and allow_none:
-        return ffi.NULL
+        return None
     elif value is None:
         raise TypeError(f"expected {varname} to be {tname}, got None")
-
-    if isinstance(value, ffi.CData):
-        tipe = ffi.typeof(value)
-        if tipe.kind == "pointer":
-            tipe = tipe.item
-        classname = _fixup_classname(tipe)
-        if classname != tname:
-            raise TypeError(f"expected {varname} to be {tname}, got {tipe.cname}")
-        return value
 
     vname = type(value).__name__
     parse_method = getattr(expected, "parse", None)
     if isinstance(value, (bytes, str)) and issubclass(expected, TPM2B_SIMPLE_OBJECT):
-        bo = expected(value)
-        return bo._cdata
+        return expected(value)
     elif isinstance(value, str) and parse_method and callable(parse_method):
-        return expected.parse(value, *args, **kwargs)._cdata
+        return expected.parse(value, *args, **kwargs)
     elif issubclass(expected, TPML_OBJECT) and isinstance(value, list):
-        return expected(value)._cdata
+        return expected(value)
     elif not isinstance(value, expected):
         raise TypeError(f"expected {varname} to be {tname}, got {vname}")
 
-    return value._cdata
+    return value
 
 
 def _check_handle_type(handle, varname, expected=None):
@@ -64,25 +60,21 @@ def _check_handle_type(handle, varname, expected=None):
         raise ValueError(msg)
 
 
+def _check_session_types(session1, session2, session3):
+    for index, session in enumerate((session1, session2, session3), 1):
+        _check_handle_type(session, f"session{index}")
+
+
 class ESAPI:
     """Initialize an ESAPI object for further use.
 
     Initialize an ESAPI object that holds all the state and metadata information
     during an interaction with the TPM.
-    If tcti is None (the default), load a TCTI in this order:
-
-        - Library libtss2-tcti-default.so (link to the preferred TCTI)
-
-        - Library libtss2-tcti-tabrmd.so (tabrmd)
-
-        - Device /dev/tpmrm0 (kernel resident resource manager)
-
-        - Device /dev/tpm0 (hardware TPM)
-
-        - TCP socket localhost:2321 (TPM simulator)
+    The pure Python implementation requires an explicit TCTI object or a
+    tpm2-tools-style TCTI configuration string.
 
     Args:
-        tcti (Union[TCTI, str]): The TCTI context used to connect to the TPM (may be None).
+        tcti (Union[TCTI, str]): The TCTI context used to connect to the TPM.
           This is established using TCTILdr or a tpm2-tools style --tcti string in the format
           of <tcti-name>:<tcti-conf> where :<tcti-conf> is optional. Defaults to None.
 
@@ -96,11 +88,8 @@ class ESAPI:
 
     This class implements the TCG defined Enhanced System API in Python see Notes below.
 
-    Note that since this implementation is a binding, the underlying tss2-esys version will matter as far
-    as the users mileage.
-
     Note that since the TCG has no specification on the ESAPI Python interface, liberties were taken to make
-    use of features in Python not found in C. While the API is very similar to the C API, its not an exact
+    use of features in Python not found in C. While the API is very similar to the C API, it is not an exact
     match and, hopefully, will be simpler to use.
 
     The specification for the C library can be found at:
@@ -116,19 +105,49 @@ class ESAPI:
                 f"Expected tcti to be type TCTI, str or None, got {type(tcti)}"
             )
 
-        self._did_load_tcti = False
+        self._owns_tcti = False
 
         # support tpm2-tools style tcti strings
         if isinstance(tcti, str):
-            self._did_load_tcti = True
+            self._owns_tcti = True
             tcti = TCTILdr.parse(tcti)
 
         self._tcti: Optional[TCTI] = tcti
-        tctx = ffi.NULL if tcti is None else tcti._tcti_context
+        transport = None if tcti is None else getattr(tcti, "_transport", None)
+        if transport is None:
+            raise RuntimeError(
+                "the pure Python ESAPI implementation requires an explicit Python TCTI"
+            )
+        self._ctx = _ESAPI(transport)
+        self._closed = False
 
-        self._ctx_pp = ffi.new("ESYS_CONTEXT **")
-        _chkrc(lib.Esys_Initialize(self._ctx_pp, tctx, ffi.NULL))
-        self._ctx = self._ctx_pp[0]
+    def _pure_password_command(self, command_code, handle, sessions, parameters=b""):
+        password = self._ctx.password_auth(handle, sessions)
+        if password is None:
+            return False
+        result = self._ctx.hierarchy_command(command_code, handle, parameters, password)
+        return result is not None
+
+    def _password_auth(self, command, handle, sessions):
+        password = self._ctx.password_auth(handle, sessions)
+        if password is None:
+            _unsupported(command)
+        return password
+
+    def _password_auths(self, command, handles, sessions):
+        passwords = self._ctx.password_auths(handles, sessions)
+        if passwords is None:
+            _unsupported(command)
+        return passwords
+
+    def _pure_policy_command(
+        self, command_code, policy_session, sessions, fields=(), raw=b""
+    ):
+        if any(session != ESYS_TR.NONE for session in sessions):
+            return False
+        return self._ctx.policy_fields(
+            command_code, policy_session, fields=fields, raw=raw
+        )
 
     def __enter__(self):
         return self
@@ -150,13 +169,13 @@ class ESAPI:
 
         C Function: Esys_Finalize
         """
-        if self._ctx_pp:
-            lib.Esys_Finalize(self._ctx_pp)
-            self._ctx = ffi.NULL
-            self._ctx_pp = ffi.NULL
-        if self._did_load_tcti and self._tcti is not None:
+        if self._ctx:
+            self._ctx.close()
+        self._ctx = None
+        if self._owns_tcti and self._tcti is not None:
             self._tcti.close()
         self._tcti = None
+        self._closed = True
 
     def is_closed(self) -> bool:
         """Checks if the ESAPI context is finalized.
@@ -164,7 +183,7 @@ class ESAPI:
         Returns:
             True is the ESAPI context is finalized else False.
         """
-        return not self._ctx_pp
+        return self._closed
 
     def get_tcti(self) -> Optional[TCTI]:
         """Return the used TCTI context.
@@ -222,17 +241,13 @@ class ESAPI:
         C Function: Esys_TR_FromTPMPublic
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        obj = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_TR_FromTPMPublic(
-                self._ctx, handle, session1, session2, session3, obj
-            )
-        )
-        return ESYS_TR(obj[0])
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.from_tpm_public(handle)
+            return ESYS_TR(result, ectx=self)
+
+        _unsupported("tr_from_tpmpublic")
 
     def tr_close(self, esys_handle: ESYS_TR) -> None:
         """Close an ESYS_TR without removing it from the TPM.
@@ -252,9 +267,7 @@ class ESAPI:
         """
 
         _check_handle_type(esys_handle, "esys_handle")
-        esys_tr_ptr = ffi.new("ESYS_TR *")
-        esys_tr_ptr[0] = esys_handle
-        _chkrc(lib.Esys_TR_Close(self._ctx, esys_tr_ptr))
+        self._ctx.close_resource(esys_handle)
 
     def tr_set_auth(
         self, esys_handle: ESYS_TR, auth_value: Union[TPM2B_AUTH, bytes, str, None]
@@ -286,8 +299,8 @@ class ESAPI:
         if auth_value is None:
             auth_value = TPM2B_AUTH()
 
-        auth_cdata = _get_cdata(auth_value, TPM2B_AUTH, "auth_value")
-        _chkrc(lib.Esys_TR_SetAuth(self._ctx, esys_handle, auth_cdata))
+        _get_value(auth_value, TPM2B_AUTH, "auth_value")
+        self._ctx.set_auth(esys_handle, auth_value)
 
     def tr_get_name(self, handle: ESYS_TR) -> TPM2B_NAME:
         """Retrieve the TPM public name of an Esys_TR object.
@@ -309,9 +322,7 @@ class ESAPI:
         """
         _check_handle_type(handle, "handle")
 
-        name = ffi.new("TPM2B_NAME **")
-        _chkrc(lib.Esys_TR_GetName(self._ctx, handle, name))
-        return TPM2B_NAME(_cdata=_get_dptr(name, lib.Esys_Free))
+        return TPM2B_NAME(self._ctx.get_name(handle))
 
     def startup(self, startup_type: TPM2_SU) -> None:
         """Invoke the TPM2_Startup command.
@@ -334,7 +345,7 @@ class ESAPI:
         """
         _check_friendly_int(startup_type, "startup_type", TPM2_SU)
 
-        _chkrc(lib.Esys_Startup(self._ctx, startup_type))
+        self._ctx.startup(startup_type)
 
     def shutdown(
         self,
@@ -367,13 +378,13 @@ class ESAPI:
 
         _check_friendly_int(shutdown_type, "shutdown_type", TPM2_SU)
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_Shutdown(self._ctx, session1, session2, session3, shutdown_type)
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            self._ctx.shutdown(shutdown_type)
+            return
+
+        _unsupported("shutdown")
 
     def self_test(
         self,
@@ -408,7 +419,11 @@ class ESAPI:
                 f"Expected full_test to be type bool, got {type(full_test)}"
             )
 
-        _chkrc(lib.Esys_SelfTest(self._ctx, session1, session2, session3, full_test))
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            self._ctx.self_test(full_test)
+            return
+
+        _unsupported("self_test")
 
     def incremental_self_test(
         self,
@@ -442,19 +457,14 @@ class ESAPI:
         TPM Command: TPM2_IncrementalSelfTest
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        to_test_cdata = _get_cdata(to_test, TPML_ALG, "to_test")
+        to_test_value = _get_value(to_test, TPML_ALG, "to_test")
 
-        todo_list = ffi.new("TPML_ALG **")
-        _chkrc(
-            lib.Esys_IncrementalSelfTest(
-                self._ctx, session1, session2, session3, to_test_cdata, todo_list
-            )
-        )
-        return TPML_ALG(_get_dptr(todo_list, lib.Esys_Free))
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            return TPML_ALG(self._ctx.incremental_self_test(to_test_value))
+
+        _unsupported("incremental_self_test")
 
     def get_test_result(
         self,
@@ -484,21 +494,13 @@ class ESAPI:
 
         TPM Command: TPM2_GetTestResult
         """
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        out_data = ffi.new("TPM2B_MAX_BUFFER **")
-        test_result = ffi.new("TPM2_RC *")
-        _chkrc(
-            lib.Esys_GetTestResult(
-                self._ctx, session1, session2, session3, out_data, test_result
-            )
-        )
-        return (
-            TPM2B_MAX_BUFFER(_get_dptr(out_data, lib.Esys_Free)),
-            TPM2_RC(test_result[0]),
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            out_data, test_result = self._ctx.get_test_result()
+            return TPM2B_MAX_BUFFER(out_data), TPM2_RC(test_result)
+
+        _unsupported("get_test_result")
 
     def start_auth_session(
         self,
@@ -546,16 +548,14 @@ class ESAPI:
 
         _check_handle_type(tpm_key, "tpm_key")
         _check_handle_type(bind, "bind")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(session_type, "session_type", TPM2_SE)
         if isinstance(auth_hash, str):
             auth_hash = TPM2_ALG.parse(auth_hash)
         _check_friendly_int(auth_hash, "auth_hash", TPM2_ALG)
 
-        nonce_caller_cdata = _get_cdata(
+        nonce_caller_value = _get_value(
             nonce_caller, TPM2B_NONCE, "nonce_caller", allow_none=True
         )
 
@@ -563,26 +563,22 @@ class ESAPI:
             symmetric = TPMT_SYM_DEF.parse(symmetric)
         elif symmetric is None:
             symmetric = TPMT_SYM_DEF(algorithm=TPM2_ALG.NULL)
-        symmetric_cdata = _get_cdata(symmetric, TPMT_SYM_DEF, "symmetric")
+        symmetric_value = _get_value(symmetric, TPMT_SYM_DEF, "symmetric")
 
-        session_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_StartAuthSession(
-                self._ctx,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            python_nonce = None if nonce_caller_value is None else nonce_caller_value
+            result = self._ctx.start_auth_session(
                 tpm_key,
                 bind,
-                session1,
-                session2,
-                session3,
-                nonce_caller_cdata,
+                python_nonce,
                 session_type,
-                symmetric_cdata,
+                symmetric_value,
                 auth_hash,
-                session_handle,
             )
-        )
+            if result is not None:
+                return ESYS_TR(result, ectx=self)
 
-        return ESYS_TR(session_handle[0], ectx=self)
+        _unsupported("start_auth_session")
 
     def trsess_set_attributes(
         self, session: ESYS_TR, attributes: Union[TPMA_SESSION, int], mask: int = 0xFF
@@ -614,7 +610,8 @@ class ESAPI:
         if not isinstance(mask, int):
             raise TypeError(f"Expected mask to be type int, got {type(attributes)}")
 
-        _chkrc(lib.Esys_TRSess_SetAttributes(self._ctx, session, attributes, mask))
+        if not self._ctx.set_session_attributes(session, attributes, mask):
+            raise TSS2_Exception(TSS2_RC.ESYS_RC_BAD_TR)
 
     def trsess_get_attributes(self, session: ESYS_TR) -> TPMA_SESSION:
         """Get session attributes.
@@ -636,11 +633,9 @@ class ESAPI:
         """
         _check_handle_type(session, "session")
 
-        attributes = ffi.new("TPMA_SESSION *")
-
-        _chkrc(lib.Esys_TRSess_GetAttributes(self._ctx, session, attributes))
-
-        return TPMA_SESSION(attributes[0])
+        attributes = self._ctx.get_session_attributes(session)
+        _require_result(attributes, "trsess_get_attributes")
+        return TPMA_SESSION(attributes)
 
     def trsess_get_nonce_tpm(self, session: ESYS_TR) -> TPM2B_NONCE:
         """Retrieve the TPM nonce of an Esys_TR session object.
@@ -663,11 +658,7 @@ class ESAPI:
         """
         _check_handle_type(session, "session")
 
-        nonce = ffi.new("TPM2B_NONCE **")
-
-        _chkrc(lib.Esys_TRSess_GetNonceTPM(self._ctx, session, nonce))
-
-        return TPM2B_NONCE(_get_dptr(nonce, lib.Esys_Free))
+        return self._ctx.get_session_nonce(session)
 
     def tr_get_tpm_handle(self, esys_handle: ESYS_TR) -> TPM2_HANDLE:
         """Retrieves the associated TPM2_HANDLE from an ESYS_TR object.
@@ -691,11 +682,10 @@ class ESAPI:
 
         _check_handle_type(esys_handle, "esys_handle")
 
-        tpm_handle = ffi.new("ESYS_TR *")
-
-        _chkrc(lib.Esys_TR_GetTpmHandle(self._ctx, esys_handle, tpm_handle))
-
-        return TPM2_HANDLE(tpm_handle[0])
+        python_handle = self._ctx.get_tpm_handle(esys_handle)
+        if python_handle is not None:
+            return TPM2_HANDLE(python_handle)
+        raise TSS2_Exception(TSS2_RC.ESYS_RC_BAD_TR)
 
     def policy_restart(
         self,
@@ -726,15 +716,16 @@ class ESAPI:
         """
 
         _check_handle_type(session_handle, "session_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyRestart(
-                self._ctx, session_handle, session1, session2, session3
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyRestart,
+            session_handle,
+            (session1, session2, session3),
+        ):
+            return
+
+        _unsupported("policy_restart")
 
     def create(
         self,
@@ -781,51 +772,39 @@ class ESAPI:
         """
 
         _check_handle_type(parent_handle, "parent_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_public_cdata = _get_cdata(in_public, TPM2B_PUBLIC, "in_public")
+        in_public_value = _get_value(in_public, TPM2B_PUBLIC, "in_public")
 
         if in_sensitive is None:
             in_sensitive = TPM2B_SENSITIVE_CREATE()
-        in_sensitive_cdata = _get_cdata(
+        in_sensitive_value = _get_value(
             in_sensitive, TPM2B_SENSITIVE_CREATE, "in_sensitive"
         )
-        outside_info_cdata = _get_cdata(outside_info, TPM2B_DATA, "outside_info")
-        creation_pCR_cdata = _get_cdata(
+        outside_info_value = _get_value(outside_info, TPM2B_DATA, "outside_info")
+        creation_pCR_value = _get_value(
             creation_pcr, TPML_PCR_SELECTION, "creation_pcr"
         )
 
-        out_private = ffi.new("TPM2B_PRIVATE **")
-        out_public = ffi.new("TPM2B_PUBLIC **")
-        creation_data = ffi.new("TPM2B_CREATION_DATA **")
-        creation_hash = ffi.new("TPM2B_DIGEST **")
-        creation_ticket = ffi.new("TPMT_TK_CREATION **")
-        _chkrc(
-            lib.Esys_Create(
-                self._ctx,
-                parent_handle,
-                session1,
-                session2,
-                session3,
-                in_sensitive_cdata,
-                in_public_cdata,
-                outside_info_cdata,
-                creation_pCR_cdata,
-                out_private,
-                out_public,
-                creation_data,
-                creation_hash,
-                creation_ticket,
-            )
+        password_auth = self._password_auth(
+            "create", parent_handle, (session1, session2, session3)
         )
+        result = self._ctx.create(
+            parent_handle,
+            in_sensitive_value,
+            in_public_value,
+            outside_info_value,
+            creation_pCR_value,
+            password_auth,
+        )
+        _require_result(result, "create")
+        private, public, creation_data, creation_hash, ticket = result
         return (
-            TPM2B_PRIVATE(_get_dptr(out_private, lib.Esys_Free)),
-            TPM2B_PUBLIC(_get_dptr(out_public, lib.Esys_Free)),
-            TPM2B_CREATION_DATA(_get_dptr(creation_data, lib.Esys_Free)),
-            TPM2B_DIGEST(_get_dptr(creation_hash, lib.Esys_Free)),
-            TPMT_TK_CREATION(_get_dptr(creation_ticket, lib.Esys_Free)),
+            TPM2B_PRIVATE(private),
+            TPM2B_PUBLIC(public),
+            TPM2B_CREATION_DATA(creation_data),
+            TPM2B_DIGEST(creation_hash),
+            TPMT_TK_CREATION(ticket),
         )
 
     def load(
@@ -866,28 +845,22 @@ class ESAPI:
         """
 
         _check_handle_type(parent_handle, "parent_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_public_cdata = _get_cdata(in_public, TPM2B_PUBLIC, "in_public")
-        in_private_cdata = _get_cdata(in_private, TPM2B_PRIVATE, "in_private")
+        in_public_value = _get_value(in_public, TPM2B_PUBLIC, "in_public")
+        in_private_value = _get_value(in_private, TPM2B_PRIVATE, "in_private")
 
-        object_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_Load(
-                self._ctx,
-                parent_handle,
-                session1,
-                session2,
-                session3,
-                in_private_cdata,
-                in_public_cdata,
-                object_handle,
-            )
+        password_auth = self._password_auth(
+            "load", parent_handle, (session1, session2, session3)
         )
-
-        return ESYS_TR(object_handle[0], ectx=self)
+        resource = self._ctx.load(
+            parent_handle,
+            in_private_value,
+            in_public_value,
+            password_auth,
+        )
+        _require_result(resource, "load")
+        return ESYS_TR(resource.esys_handle, ectx=self)
 
     def load_external(
         self,
@@ -927,33 +900,25 @@ class ESAPI:
 
         _check_friendly_int(hierarchy, "hierarchy", ESYS_TR)
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_private_cdata = _get_cdata(
+        in_private_value = _get_value(
             in_private, TPM2B_SENSITIVE, "in_private", allow_none=True
         )
 
-        in_public_cdata = _get_cdata(in_public, TPM2B_PUBLIC, "in_public")
+        in_public_value = _get_value(in_public, TPM2B_PUBLIC, "in_public")
 
         hierarchy = ESAPI._fixup_hierarchy(hierarchy)
 
-        object_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_LoadExternal(
-                self._ctx,
-                session1,
-                session2,
-                session3,
-                in_private_cdata,
-                in_public_cdata,
-                hierarchy,
-                object_handle,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            if in_private_value is None:
+                in_private_value = TPM2B_SENSITIVE()
+            resource = self._ctx.load_external(
+                in_private_value, in_public_value, hierarchy
             )
-        )
+            return ESYS_TR(resource.esys_handle, ectx=self)
 
-        return ESYS_TR(object_handle[0], ectx=self)
+        _unsupported("load_external")
 
     def read_public(
         self,
@@ -989,30 +954,19 @@ class ESAPI:
         """
 
         _check_handle_type(object_handle, "object_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        out_public = ffi.new("TPM2B_PUBLIC **")
-        name = ffi.new("TPM2B_NAME **")
-        qualified_name = ffi.new("TPM2B_NAME **")
-        _chkrc(
-            lib.Esys_ReadPublic(
-                self._ctx,
-                object_handle,
-                session1,
-                session2,
-                session3,
-                out_public,
-                name,
-                qualified_name,
-            )
-        )
-        return (
-            TPM2B_PUBLIC(_get_dptr(out_public, lib.Esys_Free)),
-            TPM2B_NAME(_get_dptr(name, lib.Esys_Free)),
-            TPM2B_NAME(_get_dptr(qualified_name, lib.Esys_Free)),
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.read_public(object_handle)
+            if result is not None:
+                out_public, name, qualified_name = result
+                return (
+                    TPM2B_PUBLIC(out_public),
+                    TPM2B_NAME(name),
+                    TPM2B_NAME(qualified_name),
+                )
+
+        _unsupported("read_public")
 
     def activate_credential(
         self,
@@ -1057,30 +1011,27 @@ class ESAPI:
         _check_handle_type(activate_handle, "activate_handle")
         _check_handle_type(key_handle, "key_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        credential_blob_cdata = _get_cdata(
+        credential_blob_value = _get_value(
             credential_blob, TPM2B_ID_OBJECT, "credential_blob"
         )
-        secret_cdata = _get_cdata(secret, TPM2B_ENCRYPTED_SECRET, "secret")
+        secret_value = _get_value(secret, TPM2B_ENCRYPTED_SECRET, "secret")
 
-        cert_info = ffi.new("TPM2B_DIGEST **")
-        _chkrc(
-            lib.Esys_ActivateCredential(
-                self._ctx,
-                activate_handle,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                credential_blob_cdata,
-                secret_cdata,
-                cert_info,
-            )
+        password_auths = self._password_auths(
+            "activate_credential",
+            (activate_handle, key_handle),
+            (session1, session2, session3),
         )
-        return TPM2B_DIGEST(_get_dptr(cert_info, lib.Esys_Free))
+        result = self._ctx.activate_credential(
+            activate_handle,
+            key_handle,
+            credential_blob_value,
+            secret_value,
+            password_auths,
+        )
+        _require_result(result, "activate_credential")
+        return TPM2B_DIGEST(result[0])
 
     def make_credential(
         self,
@@ -1123,32 +1074,22 @@ class ESAPI:
 
         _check_handle_type(handle, "handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        credential_cdata = _get_cdata(credential, TPM2B_DIGEST, "credential")
-        object_name_cdata = _get_cdata(object_name, TPM2B_NAME, "object_name")
+        credential_value = _get_value(credential, TPM2B_DIGEST, "credential")
+        object_name_value = _get_value(object_name, TPM2B_NAME, "object_name")
 
-        credential_blob = ffi.new("TPM2B_ID_OBJECT **")
-        secret = ffi.new("TPM2B_ENCRYPTED_SECRET **")
-        _chkrc(
-            lib.Esys_MakeCredential(
-                self._ctx,
-                handle,
-                session1,
-                session2,
-                session3,
-                credential_cdata,
-                object_name_cdata,
-                credential_blob,
-                secret,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.make_credential(
+                handle, credential_value, object_name_value
             )
-        )
-        return (
-            TPM2B_ID_OBJECT(_get_dptr(credential_blob, lib.Esys_Free)),
-            TPM2B_ENCRYPTED_SECRET(_get_dptr(secret, lib.Esys_Free)),
-        )
+            if result is not None:
+                return (
+                    TPM2B_ID_OBJECT(result[0]),
+                    TPM2B_ENCRYPTED_SECRET(result[1]),
+                )
+
+        _unsupported("make_credential")
 
     def unseal(
         self,
@@ -1183,17 +1124,14 @@ class ESAPI:
         """
         _check_handle_type(item_handle, "item_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        out_data = ffi.new("TPM2B_SENSITIVE_DATA **")
-        _chkrc(
-            lib.Esys_Unseal(
-                self._ctx, item_handle, session1, session2, session3, out_data
-            )
+        password_auth = self._password_auth(
+            "unseal", item_handle, (session1, session2, session3)
         )
-        return TPM2B_SENSITIVE_DATA(_get_dptr(out_data, lib.Esys_Free))
+        result = self._ctx.unseal(item_handle, password_auth)
+        _require_result(result, "unseal")
+        return TPM2B_SENSITIVE_DATA(result[0])
 
     def object_change_auth(
         self,
@@ -1233,26 +1171,18 @@ class ESAPI:
         _check_handle_type(object_handle, "object_handle")
         _check_handle_type(parent_handle, "parent_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        new_auth_cdata = _get_cdata(new_auth, TPM2B_AUTH, "new_auth")
+        new_auth_value = _get_value(new_auth, TPM2B_AUTH, "new_auth")
 
-        out_private = ffi.new("TPM2B_PRIVATE **")
-        _chkrc(
-            lib.Esys_ObjectChangeAuth(
-                self._ctx,
-                object_handle,
-                parent_handle,
-                session1,
-                session2,
-                session3,
-                new_auth_cdata,
-                out_private,
-            )
+        password = self._password_auth(
+            "object_change_auth", object_handle, (session1, session2, session3)
         )
-        return TPM2B_PRIVATE(_get_dptr(out_private, lib.Esys_Free))
+        result = self._ctx.object_change_auth(
+            object_handle, parent_handle, new_auth_value, password
+        )
+        _require_result(result, "object_change_auth")
+        return TPM2B_PRIVATE(result[0])
 
     def create_loaded(
         self,
@@ -1295,42 +1225,33 @@ class ESAPI:
         """
         _check_handle_type(parent_handle, "parent_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         if isinstance(in_public, str):
             in_public = TPM2B_TEMPLATE(TPMT_PUBLIC.parse(in_public).marshal())
 
         if in_sensitive is None:
             in_sensitive = TPM2B_SENSITIVE_CREATE()
-        in_sensitive_cdata = _get_cdata(
+        in_sensitive_value = _get_value(
             in_sensitive, TPM2B_SENSITIVE_CREATE, "in_sensitive"
         )
-        in_public_cdata = _get_cdata(in_public, TPM2B_TEMPLATE, "in_public")
+        in_public_value = _get_value(in_public, TPM2B_TEMPLATE, "in_public")
 
-        object_handle = ffi.new("ESYS_TR *")
-        out_private = ffi.new("TPM2B_PRIVATE **")
-        out_public = ffi.new("TPM2B_PUBLIC **")
-        _chkrc(
-            lib.Esys_CreateLoaded(
-                self._ctx,
-                parent_handle,
-                session1,
-                session2,
-                session3,
-                in_sensitive_cdata,
-                in_public_cdata,
-                object_handle,
-                out_private,
-                out_public,
-            )
+        password_auth = self._password_auth(
+            "create_loaded", parent_handle, (session1, session2, session3)
         )
-
+        result = self._ctx.create_loaded(
+            parent_handle,
+            in_sensitive_value,
+            in_public_value,
+            password_auth,
+        )
+        _require_result(result, "create_loaded")
+        handle, private, public = result
         return (
-            ESYS_TR(object_handle[0], ectx=self),
-            TPM2B_PRIVATE(_get_dptr(out_private, lib.Esys_Free)),
-            TPM2B_PUBLIC(_get_dptr(out_public, lib.Esys_Free)),
+            ESYS_TR(handle, ectx=self),
+            TPM2B_PRIVATE(private),
+            TPM2B_PUBLIC(public),
         )
 
     def duplicate(
@@ -1380,41 +1301,37 @@ class ESAPI:
         """
         _check_handle_type(object_handle, "object_handle")
         _check_handle_type(new_parent_handle, "new_parent_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        encryption_key_in_cdata = _get_cdata(
+        encryption_key_in_value = _get_value(
             encryption_key_in, TPM2B_DATA, "encryption_key_in", allow_none=True
         )
-        symmetric_alg_cdata = _get_cdata(
+        symmetric_alg_value = _get_value(
             symmetric_alg, TPMT_SYM_DEF_OBJECT, "symmetric_alg"
         )
 
-        encryption_key_out = ffi.new("TPM2B_DATA **")
-        duplicate = ffi.new("TPM2B_PRIVATE **")
-        out_sym_seed = ffi.new("TPM2B_ENCRYPTED_SECRET **")
-        _chkrc(
-            lib.Esys_Duplicate(
-                self._ctx,
+        if (
+            session1 not in (ESYS_TR.NONE, ESYS_TR.PASSWORD)
+            and session2 == ESYS_TR.NONE
+            and session3 == ESYS_TR.NONE
+        ):
+            if encryption_key_in_value is None:
+                encryption_key_in_value = TPM2B_DATA()
+            result = self._ctx.duplicate(
                 object_handle,
                 new_parent_handle,
+                encryption_key_in_value,
+                symmetric_alg_value,
                 session1,
-                session2,
-                session3,
-                encryption_key_in_cdata,
-                symmetric_alg_cdata,
-                encryption_key_out,
-                duplicate,
-                out_sym_seed,
             )
-        )
+            if result is not None:
+                return (
+                    TPM2B_DATA(result[0]),
+                    TPM2B_PRIVATE(result[1]),
+                    TPM2B_ENCRYPTED_SECRET(result[2]),
+                )
 
-        return (
-            TPM2B_DATA(_get_dptr(encryption_key_out, lib.Esys_Free)),
-            TPM2B_PRIVATE(_get_dptr(duplicate, lib.Esys_Free)),
-            TPM2B_ENCRYPTED_SECRET(_get_dptr(out_sym_seed, lib.Esys_Free)),
-        )
+        _unsupported("duplicate")
 
     def rewrap(
         self,
@@ -1460,38 +1377,31 @@ class ESAPI:
         """
         _check_handle_type(old_parent, "old_parent")
         _check_handle_type(new_parent, "new_parent")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_duplicate_cdata = _get_cdata(in_duplicate, TPM2B_PRIVATE, "in_duplicate")
+        in_duplicate_value = _get_value(in_duplicate, TPM2B_PRIVATE, "in_duplicate")
 
-        in_sym_seed_cdata = _get_cdata(
+        in_sym_seed_value = _get_value(
             in_sym_seed, TPM2B_ENCRYPTED_SECRET, "in_sym_seed"
         )
 
-        name_cdata = _get_cdata(name, TPM2B_NAME, "name")
+        name_value = _get_value(name, TPM2B_NAME, "name")
 
-        out_duplicate = ffi.new("TPM2B_PRIVATE **")
-        out_sym_seed = ffi.new("TPM2B_ENCRYPTED_SECRET **")
-        _chkrc(
-            lib.Esys_Rewrap(
-                self._ctx,
-                old_parent,
-                new_parent,
-                session1,
-                session2,
-                session3,
-                in_duplicate_cdata,
-                name_cdata,
-                in_sym_seed_cdata,
-                out_duplicate,
-                out_sym_seed,
-            )
+        password = self._password_auth(
+            "rewrap", old_parent, (session1, session2, session3)
         )
+        result = self._ctx.rewrap(
+            old_parent,
+            new_parent,
+            in_duplicate_value,
+            name_value,
+            in_sym_seed_value,
+            password,
+        )
+        _require_result(result, "rewrap")
         return (
-            TPM2B_PRIVATE(_get_dptr(out_duplicate, lib.Esys_Free)),
-            TPM2B_ENCRYPTED_SECRET(_get_dptr(out_sym_seed, lib.Esys_Free)),
+            TPM2B_PRIVATE(result[0]),
+            TPM2B_ENCRYPTED_SECRET(result[1]),
         )
 
     def import_(
@@ -1540,41 +1450,36 @@ class ESAPI:
         TPM Command: TPM2_Import
         """
         _check_handle_type(parent_handle, "parent_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        encryption_key_cdata = _get_cdata(encryption_key, TPM2B_DATA, "encryption_key")
+        encryption_key_value = _get_value(encryption_key, TPM2B_DATA, "encryption_key")
 
-        object_public_cdata = _get_cdata(object_public, TPM2B_PUBLIC, "object_public")
+        object_public_value = _get_value(object_public, TPM2B_PUBLIC, "object_public")
 
-        duplicate_cdata = _get_cdata(duplicate, TPM2B_PRIVATE, "duplicate")
+        duplicate_value = _get_value(duplicate, TPM2B_PRIVATE, "duplicate")
 
-        in_sym_seed_cdata = _get_cdata(
+        in_sym_seed_value = _get_value(
             in_sym_seed, TPM2B_ENCRYPTED_SECRET, "in_sym_seed"
         )
 
-        symmetric_alg_cdata = _get_cdata(
+        symmetric_alg_value = _get_value(
             symmetric_alg, TPMT_SYM_DEF_OBJECT, "symmetric_alg"
         )
 
-        out_private = ffi.new("TPM2B_PRIVATE **")
-        _chkrc(
-            lib.Esys_Import(
-                self._ctx,
-                parent_handle,
-                session1,
-                session2,
-                session3,
-                encryption_key_cdata,
-                object_public_cdata,
-                duplicate_cdata,
-                in_sym_seed_cdata,
-                symmetric_alg_cdata,
-                out_private,
-            )
+        password = self._password_auth(
+            "import_", parent_handle, (session1, session2, session3)
         )
-        return TPM2B_PRIVATE(_get_dptr(out_private, lib.Esys_Free))
+        result = self._ctx.import_object(
+            parent_handle,
+            encryption_key_value,
+            object_public_value,
+            duplicate_value,
+            in_sym_seed_value,
+            symmetric_alg_value,
+            password,
+        )
+        _require_result(result, "import_")
+        return TPM2B_PRIVATE(result[0])
 
     def rsa_encrypt(
         self,
@@ -1618,29 +1523,22 @@ class ESAPI:
         """
 
         _check_handle_type(key_handle, "key_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_RSA_DECRYPT, "in_scheme")
-        message_cdata = _get_cdata(message, TPM2B_PUBLIC_KEY_RSA, "message")
-        label_cdata = _get_cdata(label, TPM2B_DATA, "label", allow_none=True)
+        in_scheme_value = _get_value(in_scheme, TPMT_RSA_DECRYPT, "in_scheme")
+        message_value = _get_value(message, TPM2B_PUBLIC_KEY_RSA, "message")
+        label_value = _get_value(label, TPM2B_DATA, "label", allow_none=True)
 
-        out_data = ffi.new("TPM2B_PUBLIC_KEY_RSA **")
-        _chkrc(
-            lib.Esys_RSA_Encrypt(
-                self._ctx,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                message_cdata,
-                in_scheme_cdata,
-                label_cdata,
-                out_data,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            if label_value is None:
+                label_value = TPM2B_DATA()
+            result = self._ctx.rsa_encrypt(
+                key_handle, message_value, in_scheme_value, label_value
             )
-        )
-        return TPM2B_PUBLIC_KEY_RSA(_get_dptr(out_data, lib.Esys_Free))
+            if result is not None:
+                return TPM2B_PUBLIC_KEY_RSA(result[0])
+
+        _unsupported("rsa_encrypt")
 
     def rsa_decrypt(
         self,
@@ -1682,29 +1580,26 @@ class ESAPI:
         """
 
         _check_handle_type(key_handle, "key_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_RSA_DECRYPT, "in_scheme")
-        cipher_text_cdata = _get_cdata(cipher_text, TPM2B_PUBLIC_KEY_RSA, "cipher_text")
-        label_cdata = _get_cdata(label, TPM2B_DATA, "label", allow_none=True)
+        in_scheme_value = _get_value(in_scheme, TPMT_RSA_DECRYPT, "in_scheme")
+        cipher_text_value = _get_value(cipher_text, TPM2B_PUBLIC_KEY_RSA, "cipher_text")
+        label_value = _get_value(label, TPM2B_DATA, "label", allow_none=True)
 
-        message = ffi.new("TPM2B_PUBLIC_KEY_RSA **")
-        _chkrc(
-            lib.Esys_RSA_Decrypt(
-                self._ctx,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                cipher_text_cdata,
-                in_scheme_cdata,
-                label_cdata,
-                message,
-            )
+        password_auth = self._password_auth(
+            "rsa_decrypt", key_handle, (session1, session2, session3)
         )
-        return TPM2B_PUBLIC_KEY_RSA(_get_dptr(message, lib.Esys_Free))
+        if label_value is None:
+            label_value = TPM2B_DATA()
+        result = self._ctx.rsa_decrypt(
+            key_handle,
+            cipher_text_value,
+            in_scheme_value,
+            label_value,
+            password_auth,
+        )
+        _require_result(result, "rsa_decrypt")
+        return TPM2B_PUBLIC_KEY_RSA(result[0])
 
     def ecdh_key_gen(
         self,
@@ -1739,21 +1634,17 @@ class ESAPI:
         """
 
         _check_handle_type(key_handle, "key_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        z_point = ffi.new("TPM2B_ECC_POINT **")
-        pub_point = ffi.new("TPM2B_ECC_POINT **")
-        _chkrc(
-            lib.Esys_ECDH_KeyGen(
-                self._ctx, key_handle, session1, session2, session3, z_point, pub_point
-            )
-        )
-        return (
-            TPM2B_ECC_POINT(_get_dptr(z_point, lib.Esys_Free)),
-            TPM2B_ECC_POINT(_get_dptr(pub_point, lib.Esys_Free)),
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.ecdh_key_gen(key_handle)
+            if result is not None:
+                return (
+                    TPM2B_ECC_POINT(result[0]),
+                    TPM2B_ECC_POINT(result[1]),
+                )
+
+        _unsupported("ecdh_key_gen")
 
     def ecdh_zgen(
         self,
@@ -1791,25 +1682,16 @@ class ESAPI:
         """
 
         _check_handle_type(key_handle, "key_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_point_cdata = _get_cdata(in_point, TPM2B_ECC_POINT, "in_point")
+        in_point_value = _get_value(in_point, TPM2B_ECC_POINT, "in_point")
 
-        out_point = ffi.new("TPM2B_ECC_POINT **")
-        _chkrc(
-            lib.Esys_ECDH_ZGen(
-                self._ctx,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                in_point_cdata,
-                out_point,
-            )
+        password_auth = self._password_auth(
+            "ecdh_zgen", key_handle, (session1, session2, session3)
         )
-        return TPM2B_ECC_POINT(_get_dptr(out_point, lib.Esys_Free))
+        result = self._ctx.ecdh_zgen(key_handle, in_point_value, password_auth)
+        _require_result(result, "ecdh_zgen")
+        return TPM2B_ECC_POINT(result[0])
 
     def ecc_parameters(
         self,
@@ -1844,17 +1726,13 @@ class ESAPI:
 
         _check_friendly_int(curve_id, "curve_id", TPM2_ECC_CURVE)
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        parameters = ffi.new("TPMS_ALGORITHM_DETAIL_ECC **")
-        _chkrc(
-            lib.Esys_ECC_Parameters(
-                self._ctx, session1, session2, session3, curve_id, parameters
-            )
-        )
-        return TPMS_ALGORITHM_DETAIL_ECC(_get_dptr(parameters, lib.Esys_Free))
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            parameters = self._ctx.ecc_parameters(curve_id)
+            return TPMS_ALGORITHM_DETAIL_ECC(parameters)
+
+        _unsupported("ecc_parameters")
 
     def zgen_2_phase(
         self,
@@ -1897,11 +1775,9 @@ class ESAPI:
         TPM Command: TPM2_ZGen_2Phase
         """
 
-        _check_handle_type(session1, "key_a")
+        _check_handle_type(key_a, "key_a")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(in_scheme, "in_scheme", TPM2_ALG)
 
@@ -1913,30 +1789,24 @@ class ESAPI:
                 f"Expected counter to be in range of uint16_t, got {counter}"
             )
 
-        in_qs_b_cdata = _get_cdata(in_qs_b, TPM2B_ECC_POINT, "in_qs_b")
-        in_qe_b_cdata = _get_cdata(in_qe_b, TPM2B_ECC_POINT, "in_qe_b")
+        in_qs_b_value = _get_value(in_qs_b, TPM2B_ECC_POINT, "in_qs_b")
+        in_qe_b_value = _get_value(in_qe_b, TPM2B_ECC_POINT, "in_qe_b")
 
-        out_z1 = ffi.new("TPM2B_ECC_POINT **")
-        out_z2 = ffi.new("TPM2B_ECC_POINT **")
-        _chkrc(
-            lib.Esys_ZGen_2Phase(
-                self._ctx,
-                key_a,
-                session1,
-                session2,
-                session3,
-                in_qs_b_cdata,
-                in_qe_b_cdata,
-                in_scheme,
-                counter,
-                out_z1,
-                out_z2,
-            )
+        password = self._password_auth(
+            "zgen_2_phase", key_a, (session1, session2, session3)
         )
-
+        result = self._ctx.zgen_2phase(
+            key_a,
+            in_qs_b_value,
+            in_qe_b_value,
+            in_scheme,
+            counter,
+            password,
+        )
+        _require_result(result, "zgen_2_phase")
         return (
-            TPM2B_ECC_POINT(_get_dptr(out_z1, lib.Esys_Free)),
-            TPM2B_ECC_POINT(_get_dptr(out_z2, lib.Esys_Free)),
+            TPM2B_ECC_POINT(result[0]),
+            TPM2B_ECC_POINT(result[1]),
         )
 
     def encrypt_decrypt(
@@ -1983,38 +1853,32 @@ class ESAPI:
 
         _check_handle_type(key_handle, "key_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(mode, "mode", TPM2_ALG)
 
-        iv_in_cdata = _get_cdata(iv_in, TPM2B_IV, "iv_in")
-        in_data_cdata = _get_cdata(in_data, TPM2B_MAX_BUFFER, "in_data")
+        iv_in_value = _get_value(iv_in, TPM2B_IV, "iv_in")
+        in_data_value = _get_value(in_data, TPM2B_MAX_BUFFER, "in_data")
 
         if not isinstance(decrypt, bool):
             raise TypeError(f"Expected decrypt to be type bool, got {type(decrypt)}")
 
-        out_data = ffi.new("TPM2B_MAX_BUFFER **")
-        iv_out = ffi.new("TPM2B_IV **")
-        _chkrc(
-            lib.Esys_EncryptDecrypt(
-                self._ctx,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                decrypt,
-                mode,
-                iv_in_cdata,
-                in_data_cdata,
-                out_data,
-                iv_out,
-            )
+        password_auth = self._password_auth(
+            "encrypt_decrypt", key_handle, (session1, session2, session3)
         )
+        result = self._ctx.encrypt_decrypt(
+            key_handle,
+            decrypt,
+            mode,
+            iv_in_value,
+            in_data_value,
+            password_auth,
+            version=1,
+        )
+        _require_result(result, "encrypt_decrypt")
         return (
-            TPM2B_MAX_BUFFER(_get_dptr(out_data, lib.Esys_Free)),
-            TPM2B_IV(_get_dptr(iv_out, lib.Esys_Free)),
+            TPM2B_MAX_BUFFER(result[0]),
+            TPM2B_IV(result[1]),
         )
 
     def encrypt_decrypt_2(
@@ -2061,38 +1925,32 @@ class ESAPI:
 
         _check_handle_type(key_handle, "key_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(mode, "mode", TPM2_ALG)
 
-        iv_in_cdata = _get_cdata(iv_in, TPM2B_IV, "iv_in")
-        in_data_cdata = _get_cdata(in_data, TPM2B_MAX_BUFFER, "in_data")
+        iv_in_value = _get_value(iv_in, TPM2B_IV, "iv_in")
+        in_data_value = _get_value(in_data, TPM2B_MAX_BUFFER, "in_data")
 
         if not isinstance(decrypt, bool):
             raise TypeError("Expected decrypt to be type bool, got {type(decrypt)}")
 
-        out_data = ffi.new("TPM2B_MAX_BUFFER **")
-        iv_out = ffi.new("TPM2B_IV **")
-        _chkrc(
-            lib.Esys_EncryptDecrypt2(
-                self._ctx,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                in_data_cdata,
-                decrypt,
-                mode,
-                iv_in_cdata,
-                out_data,
-                iv_out,
-            )
+        password_auth = self._password_auth(
+            "encrypt_decrypt_2", key_handle, (session1, session2, session3)
         )
+        result = self._ctx.encrypt_decrypt(
+            key_handle,
+            decrypt,
+            mode,
+            iv_in_value,
+            in_data_value,
+            password_auth,
+            version=2,
+        )
+        _require_result(result, "encrypt_decrypt_2")
         return (
-            TPM2B_MAX_BUFFER(_get_dptr(out_data, lib.Esys_Free)),
-            TPM2B_IV(_get_dptr(iv_out, lib.Esys_Free)),
+            TPM2B_MAX_BUFFER(result[0]),
+            TPM2B_IV(result[1]),
         )
 
     def hash(
@@ -2132,36 +1990,23 @@ class ESAPI:
         TPM Command: TPM2_Hash
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
 
         _check_friendly_int(hierarchy, "hierarchy", ESYS_TR)
         hierarchy = ESAPI._fixup_hierarchy(hierarchy)
 
-        data_cdata = _get_cdata(data, TPM2B_MAX_BUFFER, "data")
+        data_value = _get_value(data, TPM2B_MAX_BUFFER, "data")
 
-        out_hash = ffi.new("TPM2B_DIGEST **")
-        validation = ffi.new("TPMT_TK_HASHCHECK **")
-        _chkrc(
-            lib.Esys_Hash(
-                self._ctx,
-                session1,
-                session2,
-                session3,
-                data_cdata,
-                hash_alg,
-                hierarchy,
-                out_hash,
-                validation,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            out_hash, validation = self._ctx.hash(data_value, hash_alg, hierarchy)
+            return (
+                TPM2B_DIGEST(out_hash),
+                TPMT_TK_HASHCHECK(validation),
             )
-        )
-        return (
-            TPM2B_DIGEST(_get_dptr(out_hash, lib.Esys_Free)),
-            TPMT_TK_HASHCHECK(_get_dptr(validation, lib.Esys_Free)),
-        )
+
+        _unsupported("hash")
 
     def hmac(
         self,
@@ -2199,28 +2044,18 @@ class ESAPI:
         TPM Command: TPM2_HMAC
         """
         _check_handle_type(handle, "handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
 
-        buffer_cdata = _get_cdata(buffer, TPM2B_MAX_BUFFER, "buffer")
+        buffer_value = _get_value(buffer, TPM2B_MAX_BUFFER, "buffer")
 
-        out_hMAC = ffi.new("TPM2B_DIGEST **")
-        _chkrc(
-            lib.Esys_HMAC(
-                self._ctx,
-                handle,
-                session1,
-                session2,
-                session3,
-                buffer_cdata,
-                hash_alg,
-                out_hMAC,
-            )
+        password_auth = self._password_auth(
+            "hmac", handle, (session1, session2, session3)
         )
-        return TPM2B_DIGEST(_get_dptr(out_hMAC, lib.Esys_Free))
+        result = self._ctx.hmac(handle, buffer_value, hash_alg, password_auth)
+        _require_result(result, "hmac")
+        return TPM2B_DIGEST(result[0])
 
     def mac(
         self,
@@ -2257,32 +2092,25 @@ class ESAPI:
 
         TPM Command: TPM2_MAC
         """
-        if not _lib_version_atleast("tss2-esys", "4.0.0"):
-            raise NotImplementedError("MAC api not supported below ESAPI v4")
-
         _check_handle_type(handle, "handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
 
-        buffer_cdata = _get_cdata(buffer, TPM2B_MAX_BUFFER, "buffer")
+        buffer_value = _get_value(buffer, TPM2B_MAX_BUFFER, "buffer")
 
-        out_MAC = ffi.new("TPM2B_DIGEST **")
-        _chkrc(
-            lib.Esys_MAC(
-                self._ctx,
-                handle,
-                session1,
-                session2,
-                session3,
-                buffer_cdata,
-                hash_alg,
-                out_MAC,
-            )
+        password_auth = self._password_auth(
+            "mac", handle, (session1, session2, session3)
         )
-        return TPM2B_DIGEST(_get_dptr(out_MAC, lib.Esys_Free))
+        result = self._ctx.hmac(
+            handle,
+            buffer_value,
+            hash_alg,
+            password_auth,
+            command_code=TPM2_CC.MAC,
+        )
+        _require_result(result, "mac")
+        return TPM2B_DIGEST(result[0])
 
     def get_random(
         self,
@@ -2315,23 +2143,23 @@ class ESAPI:
         TPM Command: TPM2_GetRandom
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         if not isinstance(bytes_requested, int):
             raise TypeError(
                 f"Expected bytes_requested type to be int, got {type(bytes_requested)}"
             )
 
-        random_bytes = ffi.new("TPM2B_DIGEST **")
-        _chkrc(
-            lib.Esys_GetRandom(
-                self._ctx, session1, session2, session3, bytes_requested, random_bytes
-            )
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            return TPM2B_DIGEST(self._ctx.get_random(bytes_requested))
+        if (
+            session1 not in (ESYS_TR.NONE, ESYS_TR.PASSWORD)
+            and session2 == ESYS_TR.NONE
+            and session3 == ESYS_TR.NONE
+        ):
+            return TPM2B_DIGEST(self._ctx.get_random_session(bytes_requested, session1))
 
-        return TPM2B_DIGEST(_get_dptr(random_bytes, lib.Esys_Free))
+        _unsupported("get_random")
 
     def stir_random(
         self,
@@ -2361,15 +2189,15 @@ class ESAPI:
         TPM Command: TPM2_StirRandom
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_data_cdata = _get_cdata(in_data, TPM2B_SENSITIVE_DATA, "in_data")
+        in_data_value = _get_value(in_data, TPM2B_SENSITIVE_DATA, "in_data")
 
-        _chkrc(
-            lib.Esys_StirRandom(self._ctx, session1, session2, session3, in_data_cdata)
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            self._ctx.stir_random(in_data_value)
+            return
+
+        _unsupported("stir_random")
 
     def hmac_start(
         self,
@@ -2409,32 +2237,21 @@ class ESAPI:
 
         _check_handle_type(handle, "handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
 
         if auth is None:
             auth = TPM2B_AUTH()
 
-        auth_cdata = _get_cdata(auth, TPM2B_AUTH, "auth")
+        auth_value = _get_value(auth, TPM2B_AUTH, "auth")
 
-        sequence_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_HMAC_Start(
-                self._ctx,
-                handle,
-                session1,
-                session2,
-                session3,
-                auth_cdata,
-                hash_alg,
-                sequence_handle,
-            )
+        password_auth = self._password_auth(
+            "hmac_start", handle, (session1, session2, session3)
         )
-
-        return ESYS_TR(sequence_handle[0], ectx=self)
+        result = self._ctx.hmac_start(handle, auth_value, hash_alg, password_auth)
+        _require_result(result, "hmac_start")
+        return ESYS_TR(result, ectx=self)
 
     def mac_start(
         self,
@@ -2472,37 +2289,29 @@ class ESAPI:
         TPM Command: TPM2_MAC_Start
         """
 
-        if not _lib_version_atleast("tss2-esys", "4.0.0"):
-            raise NotImplementedError("MAC api not supported below ESAPI v4")
-
         _check_handle_type(handle, "handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
 
         if auth is None:
             auth = TPM2B_AUTH()
 
-        auth_cdata = _get_cdata(auth, TPM2B_AUTH, "auth")
+        auth_value = _get_value(auth, TPM2B_AUTH, "auth")
 
-        sequence_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_MAC_Start(
-                self._ctx,
-                handle,
-                session1,
-                session2,
-                session3,
-                auth_cdata,
-                hash_alg,
-                sequence_handle,
-            )
+        password_auth = self._password_auth(
+            "mac_start", handle, (session1, session2, session3)
         )
-
-        return ESYS_TR(sequence_handle[0], ectx=self)
+        result = self._ctx.hmac_start(
+            handle,
+            auth_value,
+            hash_alg,
+            password_auth,
+            command_code=TPM2_CC.MAC_Start,
+        )
+        _require_result(result, "mac_start")
+        return ESYS_TR(result, ectx=self)
 
     def hash_sequence_start(
         self,
@@ -2538,31 +2347,20 @@ class ESAPI:
         TPM Command: TPM2_HashSequenceStart
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
 
         if auth is None:
             auth = TPM2B_AUTH()
 
-        auth_cdata = _get_cdata(auth, TPM2B_AUTH, "auth")
+        auth_value = _get_value(auth, TPM2B_AUTH, "auth")
 
-        sequence_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_HashSequenceStart(
-                self._ctx,
-                session1,
-                session2,
-                session3,
-                auth_cdata,
-                hash_alg,
-                sequence_handle,
-            )
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.hash_sequence_start(auth_value, hash_alg)
+            return ESYS_TR(result, ectx=self)
 
-        return ESYS_TR(sequence_handle[0], ectx=self)
+        _unsupported("hash_sequence_start")
 
     def sequence_update(
         self,
@@ -2596,17 +2394,19 @@ class ESAPI:
         """
 
         _check_handle_type(sequence_handle, "sequence_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        buffer_cdata = _get_cdata(buffer, TPM2B_MAX_BUFFER, "buffer", allow_none=True)
+        buffer_value = _get_value(buffer, TPM2B_MAX_BUFFER, "buffer", allow_none=True)
 
-        _chkrc(
-            lib.Esys_SequenceUpdate(
-                self._ctx, sequence_handle, session1, session2, session3, buffer_cdata
-            )
+        password_auth = self._password_auth(
+            "sequence_update", sequence_handle, (session1, session2, session3)
         )
+        if buffer_value is None:
+            buffer_value = TPM2B_MAX_BUFFER()
+        if self._ctx.sequence_update(sequence_handle, buffer_value, password_auth):
+            return
+
+        _unsupported("sequence_update")
 
     def sequence_complete(
         self,
@@ -2647,34 +2447,25 @@ class ESAPI:
         """
 
         _check_handle_type(sequence_handle, "sequence_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(hierarchy, "hierarchy", ESYS_TR)
         hierarchy = ESAPI._fixup_hierarchy(hierarchy)
 
-        buffer_cdata = _get_cdata(buffer, TPM2B_MAX_BUFFER, "buffer", allow_none=True)
+        buffer_value = _get_value(buffer, TPM2B_MAX_BUFFER, "buffer", allow_none=True)
 
-        result = ffi.new("TPM2B_DIGEST **")
-        validation = ffi.new("TPMT_TK_HASHCHECK **")
-        _chkrc(
-            lib.Esys_SequenceComplete(
-                self._ctx,
-                sequence_handle,
-                session1,
-                session2,
-                session3,
-                buffer_cdata,
-                hierarchy,
-                result,
-                validation,
-            )
+        password_auth = self._password_auth(
+            "sequence_complete", sequence_handle, (session1, session2, session3)
         )
-
+        if buffer_value is None:
+            buffer_value = TPM2B_MAX_BUFFER()
+        result = self._ctx.sequence_complete(
+            sequence_handle, buffer_value, hierarchy, password_auth
+        )
+        _require_result(result, "sequence_complete")
         return (
-            TPM2B_DIGEST(_get_dptr(result, lib.Esys_Free)),
-            TPMT_TK_HASHCHECK(_get_dptr(validation, lib.Esys_Free)),
+            TPM2B_DIGEST(result[0]),
+            TPMT_TK_HASHCHECK(result[1]),
         )
 
     def event_sequence_complete(
@@ -2714,28 +2505,27 @@ class ESAPI:
         """
 
         _check_handle_type(sequence_handle, "sequence_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_friendly_int(pcr_handle, "pcr_handle", ESYS_TR)
 
-        buffer_cdata = _get_cdata(buffer, TPM2B_MAX_BUFFER, "buffer", allow_none=True)
+        buffer_value = _get_value(buffer, TPM2B_MAX_BUFFER, "buffer", allow_none=True)
 
-        results = ffi.new("TPML_DIGEST_VALUES **")
-        _chkrc(
-            lib.Esys_EventSequenceComplete(
-                self._ctx,
-                pcr_handle,
-                sequence_handle,
-                session1,
-                session2,
-                session3,
-                buffer_cdata,
-                results,
-            )
+        password_auths = self._password_auths(
+            "event_sequence_complete",
+            (pcr_handle, sequence_handle),
+            (session1, session2, session3),
         )
-        return TPML_DIGEST_VALUES(_get_dptr(results, lib.Esys_Free))
+        if buffer_value is None:
+            buffer_value = TPM2B_MAX_BUFFER()
+        result = self._ctx.event_sequence_complete(
+            pcr_handle,
+            sequence_handle,
+            buffer_value,
+            *password_auths,
+        )
+        _require_result(result, "event_sequence_complete")
+        return TPML_DIGEST_VALUES(result[0])
 
     def certify(
         self,
@@ -2779,34 +2569,27 @@ class ESAPI:
 
         _check_handle_type(object_handle, "object_handle")
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        qualifying_data_cdata = _get_cdata(
+        qualifying_data_value = _get_value(
             qualifying_data, TPM2B_DATA, "qualifying_data"
         )
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
 
-        certify_info = ffi.new("TPM2B_ATTEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_Certify(
-                self._ctx,
-                object_handle,
-                sign_handle,
-                session1,
-                session2,
-                session3,
-                qualifying_data_cdata,
-                in_scheme_cdata,
-                certify_info,
-                signature,
-            )
+        password_auths = self._password_auths(
+            "certify", (object_handle, sign_handle), (session1, session2, session3)
         )
+        result = self._ctx.certify(
+            object_handle,
+            sign_handle,
+            qualifying_data_value,
+            in_scheme_value,
+            password_auths,
+        )
+        _require_result(result, "certify")
         return (
-            TPM2B_ATTEST(_get_dptr(certify_info, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_ATTEST(result[0]),
+            TPMT_SIGNATURE(result[1]),
         )
 
     def certify_creation(
@@ -2856,40 +2639,33 @@ class ESAPI:
 
         _check_handle_type(object_handle, "object_handle")
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        qualifying_data_cdata = _get_cdata(
+        qualifying_data_value = _get_value(
             qualifying_data, TPM2B_DATA, "qualifying_data"
         )
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
-        creation_hash_cdata = _get_cdata(creation_hash, TPM2B_DIGEST, "creation_hash")
-        creation_ticket_cdata = _get_cdata(
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        creation_hash_value = _get_value(creation_hash, TPM2B_DIGEST, "creation_hash")
+        creation_ticket_value = _get_value(
             creation_ticket, TPMT_TK_CREATION, "creation_ticket"
         )
 
-        certify_info = ffi.new("TPM2B_ATTEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_CertifyCreation(
-                self._ctx,
-                sign_handle,
-                object_handle,
-                session1,
-                session2,
-                session3,
-                qualifying_data_cdata,
-                creation_hash_cdata,
-                in_scheme_cdata,
-                creation_ticket_cdata,
-                certify_info,
-                signature,
-            )
+        password_auth = self._password_auth(
+            "certify_creation", sign_handle, (session1, session2, session3)
         )
+        result = self._ctx.certify_creation(
+            sign_handle,
+            object_handle,
+            qualifying_data_value,
+            creation_hash_value,
+            in_scheme_value,
+            creation_ticket_value,
+            password_auth,
+        )
+        _require_result(result, "certify_creation")
         return (
-            TPM2B_ATTEST(_get_dptr(certify_info, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_ATTEST(result[0]),
+            TPMT_SIGNATURE(result[1]),
         )
 
     def quote(
@@ -2933,37 +2709,30 @@ class ESAPI:
         """
 
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        qualifying_data_cdata = _get_cdata(
+        qualifying_data_value = _get_value(
             qualifying_data, TPM2B_DATA, "qualifying_data"
         )
 
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
 
-        PCRselect_cdata = _get_cdata(pcr_select, TPML_PCR_SELECTION, "pcr_select")
+        PCRselect_value = _get_value(pcr_select, TPML_PCR_SELECTION, "pcr_select")
 
-        quoted = ffi.new("TPM2B_ATTEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_Quote(
-                self._ctx,
-                sign_handle,
-                session1,
-                session2,
-                session3,
-                qualifying_data_cdata,
-                in_scheme_cdata,
-                PCRselect_cdata,
-                quoted,
-                signature,
-            )
+        password_auth = self._password_auth(
+            "quote", sign_handle, (session1, session2, session3)
         )
+        result = self._ctx.quote(
+            sign_handle,
+            qualifying_data_value,
+            in_scheme_value,
+            PCRselect_value,
+            password_auth,
+        )
+        _require_result(result, "quote")
         return (
-            TPM2B_ATTEST(_get_dptr(quoted, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_ATTEST(result[0]),
+            TPMT_SIGNATURE(result[1]),
         )
 
     def get_session_audit_digest(
@@ -3017,36 +2786,33 @@ class ESAPI:
             expected=[ESYS_TR.ENDORSEMENT],
         )
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        qualifying_data_cdata = _get_cdata(
+        qualifying_data_value = _get_value(
             qualifying_data, TPM2B_DATA, "qualifying_data", allow_none=True
         )
 
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
 
-        audit_info = ffi.new("TPM2B_ATTEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_GetSessionAuditDigest(
-                self._ctx,
-                privacy_admin_handle,
-                sign_handle,
-                session_handle,
-                session1,
-                session2,
-                session3,
-                qualifying_data_cdata,
-                in_scheme_cdata,
-                audit_info,
-                signature,
-            )
+        auths = self._password_auths(
+            "get_session_audit_digest",
+            (privacy_admin_handle, sign_handle),
+            (session1, session2, session3),
         )
+        if qualifying_data_value is None:
+            qualifying_data_value = TPM2B_DATA()
+        result = self._ctx.get_session_audit_digest(
+            privacy_admin_handle,
+            sign_handle,
+            session_handle,
+            qualifying_data_value,
+            in_scheme_value,
+            auths,
+        )
+        _require_result(result, "get_session_audit_digest")
         return (
-            TPM2B_ATTEST(_get_dptr(audit_info, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_ATTEST(result[0]),
+            TPMT_SIGNATURE(result[1]),
         )
 
     def get_command_audit_digest(
@@ -3094,35 +2860,32 @@ class ESAPI:
             privacy_handle, "privacy_handle", expected=[ESYS_TR.ENDORSEMENT]
         )
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        qualifying_data_cdata = _get_cdata(
+        qualifying_data_value = _get_value(
             qualifying_data, TPM2B_DATA, "qualifying_data", allow_none=True
         )
 
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
 
-        audit_info = ffi.new("TPM2B_ATTEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_GetCommandAuditDigest(
-                self._ctx,
-                privacy_handle,
-                sign_handle,
-                session1,
-                session2,
-                session3,
-                qualifying_data_cdata,
-                in_scheme_cdata,
-                audit_info,
-                signature,
-            )
+        auths = self._password_auths(
+            "get_command_audit_digest",
+            (privacy_handle, sign_handle),
+            (session1, session2, session3),
         )
+        if qualifying_data_value is None:
+            qualifying_data_value = TPM2B_DATA()
+        result = self._ctx.get_command_audit_digest(
+            privacy_handle,
+            sign_handle,
+            qualifying_data_value,
+            in_scheme_value,
+            auths,
+        )
+        _require_result(result, "get_command_audit_digest")
         return (
-            TPM2B_ATTEST(_get_dptr(audit_info, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_ATTEST(result[0]),
+            TPMT_SIGNATURE(result[1]),
         )
 
     def get_time(
@@ -3170,35 +2933,32 @@ class ESAPI:
             privacy_admin_handle, "privacy_admin_handle", expected=[ESYS_TR.ENDORSEMENT]
         )
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        qualifying_data_cdata = _get_cdata(
+        qualifying_data_value = _get_value(
             qualifying_data, TPM2B_DATA, "qualifying_data", allow_none=True
         )
 
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
 
-        time_info = ffi.new("TPM2B_ATTEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_GetTime(
-                self._ctx,
-                privacy_admin_handle,
-                sign_handle,
-                session1,
-                session2,
-                session3,
-                qualifying_data_cdata,
-                in_scheme_cdata,
-                time_info,
-                signature,
-            )
+        auths = self._password_auths(
+            "get_time",
+            (privacy_admin_handle, sign_handle),
+            (session1, session2, session3),
         )
+        if qualifying_data_value is None:
+            qualifying_data_value = TPM2B_DATA()
+        result = self._ctx.get_time(
+            privacy_admin_handle,
+            sign_handle,
+            qualifying_data_value,
+            in_scheme_value,
+            auths,
+        )
+        _require_result(result, "get_time")
         return (
-            TPM2B_ATTEST(_get_dptr(time_info, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_ATTEST(result[0]),
+            TPMT_SIGNATURE(result[1]),
         )
 
     def certify_x509(
@@ -3239,45 +2999,33 @@ class ESAPI:
 
         TPM Command: TPM2_CertifyX509
         """
-        if not _lib_version_atleast("tss2-esys", "3.1.0"):
-            raise NotImplementedError("certify_x509 requires tss2-esys 3.1.0 or higher")
-
         _check_handle_type(object_handle, "object_handle")
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         reserved = TPM2B_DATA()
-        reserved_cdata = _get_cdata(reserved, TPM2B_DATA, "reserved")
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
-        partial_certificate_cdata = _get_cdata(
+        reserved_value = _get_value(reserved, TPM2B_DATA, "reserved")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        partial_certificate_value = _get_value(
             partial_certificate, TPM2B_MAX_BUFFER, "partial_certificate"
         )
 
-        added_to_certificate = ffi.new("TPM2B_MAX_BUFFER **")
-        tbs_digest = ffi.new("TPM2B_DIGEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_CertifyX509(
-                self._ctx,
-                object_handle,
-                sign_handle,
-                session1,
-                session2,
-                session3,
-                reserved_cdata,
-                in_scheme_cdata,
-                partial_certificate_cdata,
-                added_to_certificate,
-                tbs_digest,
-                signature,
-            )
+        password_auths = self._password_auths(
+            "certify_x509", (object_handle, sign_handle), (session1, session2, session3)
         )
+        result = self._ctx.certify_x509(
+            object_handle,
+            sign_handle,
+            reserved_value,
+            in_scheme_value,
+            partial_certificate_value,
+            password_auths,
+        )
+        _require_result(result, "certify_x509")
         return (
-            TPM2B_MAX_BUFFER(_get_dptr(added_to_certificate, lib.Esys_Free)),
-            TPM2B_DIGEST(_get_dptr(tbs_digest, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_MAX_BUFFER(result[0]),
+            TPM2B_DIGEST(result[1]),
+            TPMT_SIGNATURE(result[2]),
         )
 
     def commit(
@@ -3321,39 +3069,22 @@ class ESAPI:
         TPM Command: TPM2_Commit
         """
         _check_handle_type(sign_handle, "sign_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        P1_cdata = _get_cdata(p1, TPM2B_ECC_POINT, "p1")
-        s2_cdata = _get_cdata(s2, TPM2B_SENSITIVE_DATA, "s2")
-        y2_cdata = _get_cdata(y2, TPM2B_ECC_PARAMETER, "y2")
+        P1_value = _get_value(p1, TPM2B_ECC_POINT, "p1")
+        s2_value = _get_value(s2, TPM2B_SENSITIVE_DATA, "s2")
+        y2_value = _get_value(y2, TPM2B_ECC_PARAMETER, "y2")
 
-        K = ffi.new("TPM2B_ECC_POINT **")
-        L = ffi.new("TPM2B_ECC_POINT **")
-        E = ffi.new("TPM2B_ECC_POINT **")
-        counter = ffi.new("UINT16 *")
-        _chkrc(
-            lib.Esys_Commit(
-                self._ctx,
-                sign_handle,
-                session1,
-                session2,
-                session3,
-                P1_cdata,
-                s2_cdata,
-                y2_cdata,
-                K,
-                L,
-                E,
-                counter,
-            )
+        password = self._password_auth(
+            "commit", sign_handle, (session1, session2, session3)
         )
+        result = self._ctx.commit(sign_handle, P1_value, s2_value, y2_value, password)
+        _require_result(result, "commit")
         return (
-            TPM2B_ECC_POINT(_get_dptr(K, lib.Esys_Free)),
-            TPM2B_ECC_POINT(_get_dptr(L, lib.Esys_Free)),
-            TPM2B_ECC_POINT(_get_dptr(E, lib.Esys_Free)),
-            counter[0],
+            TPM2B_ECC_POINT(result[0]),
+            TPM2B_ECC_POINT(result[1]),
+            TPM2B_ECC_POINT(result[2]),
+            result[3],
         )
 
     def ec_ephemeral(
@@ -3390,18 +3121,13 @@ class ESAPI:
         """
 
         _check_friendly_int(curve_id, "curve_id", TPM2_ECC_CURVE)
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        Q = ffi.new("TPM2B_ECC_POINT **")
-        counter = ffi.new("UINT16 *")
-        _chkrc(
-            lib.Esys_EC_Ephemeral(
-                self._ctx, session1, session2, session3, curve_id, Q, counter
-            )
-        )
-        return (TPM2B_ECC_POINT(_get_dptr(Q, lib.Esys_Free)), counter[0])
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            point, counter = self._ctx.ec_ephemeral(curve_id)
+            return TPM2B_ECC_POINT(point), counter
+
+        _unsupported("ec_ephemeral")
 
     def verify_signature(
         self,
@@ -3439,27 +3165,19 @@ class ESAPI:
         TPM Command: TPM2_VerifySignature
         """
         _check_handle_type(key_handle, "key_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        digest_cdata = _get_cdata(digest, TPM2B_DIGEST, "digest")
-        signature_cdata = _get_cdata(signature, TPMT_SIGNATURE, "signature")
+        digest_value = _get_value(digest, TPM2B_DIGEST, "digest")
+        signature_value = _get_value(signature, TPMT_SIGNATURE, "signature")
 
-        validation = ffi.new("TPMT_TK_VERIFIED **")
-        _chkrc(
-            lib.Esys_VerifySignature(
-                self._ctx,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                digest_cdata,
-                signature_cdata,
-                validation,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.verify_signature(
+                key_handle, digest_value, signature_value
             )
-        )
-        return TPMT_TK_VERIFIED(_get_dptr(validation, lib.Esys_Free))
+            if result is not None:
+                return TPMT_TK_VERIFIED(result[0])
+
+        _unsupported("verify_signature")
 
     def sign(
         self,
@@ -3500,34 +3218,29 @@ class ESAPI:
         """
 
         _check_handle_type(key_handle, "key_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         if validation is None:
             validation = TPMT_TK_HASHCHECK(
                 tag=TPM2_ST.HASHCHECK, hierarchy=TPM2_RH.NULL
             )
 
-        digest_cdata = _get_cdata(digest, TPM2B_DIGEST, "digest")
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
-        validation_cdata = _get_cdata(validation, TPMT_TK_HASHCHECK, "validation")
+        digest_value = _get_value(digest, TPM2B_DIGEST, "digest")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        validation_value = _get_value(validation, TPMT_TK_HASHCHECK, "validation")
 
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_Sign(
-                self._ctx,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                digest_cdata,
-                in_scheme_cdata,
-                validation_cdata,
-                signature,
-            )
+        password_auth = self._password_auth(
+            "sign", key_handle, (session1, session2, session3)
         )
-        return TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free))
+        result = self._ctx.sign(
+            key_handle,
+            digest_value,
+            in_scheme_value,
+            validation_value,
+            password_auth,
+        )
+        _require_result(result, "sign")
+        return TPMT_SIGNATURE(result[0])
 
     def set_command_code_audit_status(
         self,
@@ -3568,25 +3281,26 @@ class ESAPI:
 
         _check_friendly_int(audit_alg, "audit_alg", TPM2_ALG)
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        set_list_cdata = _get_cdata(set_list, TPML_CC, "set_list")
-        clear_list_cdata = _get_cdata(clear_list, TPML_CC, "digest")
+        set_list_value = _get_value(set_list, TPML_CC, "set_list")
+        clear_list_value = _get_value(clear_list, TPML_CC, "digest")
 
-        _chkrc(
-            lib.Esys_SetCommandCodeAuditStatus(
-                self._ctx,
-                auth,
-                session1,
-                session2,
-                session3,
-                audit_alg,
-                set_list_cdata,
-                clear_list_cdata,
-            )
+        password = self._password_auth(
+            "set_command_code_audit_status", auth, (session1, session2, session3)
         )
+        result = self._ctx.hierarchy_fields(
+            TPM2_CC.SetCommandCodeAuditStatus,
+            auth,
+            (
+                (set_list_value, "TPML_CC"),
+                (clear_list_value, "TPML_CC"),
+            ),
+            password,
+            prefix=int(audit_alg).to_bytes(2, "big"),
+        )
+        _require_result(result, "set_command_code_audit_status")
+        return
 
     def pcr_extend(
         self,
@@ -3621,17 +3335,17 @@ class ESAPI:
 
         _check_handle_type(pcr_handle, "pcr_handle")
 
-        digests_cdata = _get_cdata(digests, TPML_DIGEST_VALUES, "digests")
+        digests_value = _get_value(digests, TPML_DIGEST_VALUES, "digests")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PCR_Extend(
-                self._ctx, pcr_handle, session1, session2, session3, digests_cdata
-            )
+        password = self._password_auth(
+            "pcr_extend", pcr_handle, (session1, session2, session3)
         )
+        if self._ctx.pcr_extend(pcr_handle, digests_value, password):
+            return
+
+        _unsupported("pcr_extend")
 
     def pcr_event(
         self,
@@ -3667,27 +3381,18 @@ class ESAPI:
         TPM Command: TPM2_PCR_Event
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         _check_handle_type(pcr_handle, "pcr_handle")
 
-        event_data_cdata = _get_cdata(event_data, TPM2B_EVENT, "event_data")
+        event_data_value = _get_value(event_data, TPM2B_EVENT, "event_data")
 
-        digests = ffi.new("TPML_DIGEST_VALUES **")
-        _chkrc(
-            lib.Esys_PCR_Event(
-                self._ctx,
-                pcr_handle,
-                session1,
-                session2,
-                session3,
-                event_data_cdata,
-                digests,
-            )
+        password = self._password_auth(
+            "pcr_event", pcr_handle, (session1, session2, session3)
         )
-        return TPML_DIGEST_VALUES(_get_dptr(digests, lib.Esys_Free))
+        result = self._ctx.pcr_event(pcr_handle, event_data_value, password)
+        _require_result(result, "pcr_event")
+        return TPML_DIGEST_VALUES(result[0])
 
     def pcr_read(
         self,
@@ -3721,35 +3426,23 @@ class ESAPI:
 
         TPM Command: TPM2_PCR_Read
         """
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        pcr_selection_in_cdata = _get_cdata(
+        pcr_selection_in_value = _get_value(
             pcr_selection_in, TPML_PCR_SELECTION, "pcr_selection_in"
         )
 
-        pcr_update_counter = ffi.new("UINT32 *")
-        pcr_selection_out = ffi.new("TPML_PCR_SELECTION **")
-        pcr_values = ffi.new("TPML_DIGEST **")
-        _chkrc(
-            lib.Esys_PCR_Read(
-                self._ctx,
-                session1,
-                session2,
-                session3,
-                pcr_selection_in_cdata,
-                pcr_update_counter,
-                pcr_selection_out,
-                pcr_values,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            update_counter, selection_out, values = self._ctx.pcr_read(
+                pcr_selection_in_value
             )
-        )
+            return (
+                update_counter,
+                TPML_PCR_SELECTION(selection_out),
+                TPML_DIGEST(values),
+            )
 
-        return (
-            pcr_update_counter[0],
-            TPML_PCR_SELECTION(_cdata=_get_dptr(pcr_selection_out, lib.Esys_Free)),
-            TPML_DIGEST(_cdata=_get_dptr(pcr_values, lib.Esys_Free)),
-        )
+        _unsupported("pcr_read")
 
     def pcr_allocate(
         self,
@@ -3787,38 +3480,18 @@ class ESAPI:
         TPM Command: TPM2_PCR_Allocate
         """
         _check_handle_type(auth_handle, "auth_handle", expected=[ESYS_TR.PLATFORM])
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        pcr_allocation_cdata = _get_cdata(
+        pcr_allocation_value = _get_value(
             pcr_allocation, TPML_PCR_SELECTION, "pcr_allocation"
         )
 
-        allocation_success = ffi.new("TPMI_YES_NO *")
-        max_pCR = ffi.new("UINT32 *")
-        size_needed = ffi.new("UINT32 *")
-        size_available = ffi.new("UINT32 *")
-        _chkrc(
-            lib.Esys_PCR_Allocate(
-                self._ctx,
-                auth_handle,
-                session1,
-                session2,
-                session3,
-                pcr_allocation_cdata,
-                allocation_success,
-                max_pCR,
-                size_needed,
-                size_available,
-            )
+        password = self._password_auth(
+            "pcr_allocate", auth_handle, (session1, session2, session3)
         )
-        return (
-            bool(allocation_success[0]),
-            max_pCR[0],
-            size_needed[0],
-            size_available[0],
-        )
+        result = self._ctx.pcr_allocate(auth_handle, pcr_allocation_value, password)
+        _require_result(result, "pcr_allocate")
+        return result
 
     def pcr_set_auth_policy(
         self,
@@ -3860,24 +3533,21 @@ class ESAPI:
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
         _check_friendly_int(pcr_num, "pcr_num", ESYS_TR)
 
-        auth_policy_cdata = _get_cdata(auth_policy, TPM2B_DIGEST, "auth_policy")
+        auth_policy_value = _get_value(auth_policy, TPM2B_DIGEST, "auth_policy")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PCR_SetAuthPolicy(
-                self._ctx,
-                auth_handle,
-                session1,
-                session2,
-                session3,
-                auth_policy_cdata,
-                hash_alg,
-                pcr_num,
+        if (session1, session2, session3) == (
+            ESYS_TR.PASSWORD,
+            ESYS_TR.NONE,
+            ESYS_TR.NONE,
+        ):
+            self._ctx.pcr_set_auth_policy(
+                auth_handle, auth_policy_value, hash_alg, pcr_num
             )
-        )
+            return
+
+        _unsupported("pcr_set_auth_policy")
 
     def pcr_set_auth_value(
         self,
@@ -3912,17 +3582,18 @@ class ESAPI:
 
         _check_friendly_int(pcr_handle, "pcr_handle", ESYS_TR)
 
-        auth_cdata = _get_cdata(auth, TPM2B_DIGEST, "auth")
+        auth_value = _get_value(auth, TPM2B_DIGEST, "auth")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PCR_SetAuthValue(
-                self._ctx, pcr_handle, session1, session2, session3, auth_cdata
-            )
-        )
+        if (session1, session2, session3) == (
+            ESYS_TR.PASSWORD,
+            ESYS_TR.NONE,
+            ESYS_TR.NONE,
+        ) and self._ctx.pcr_set_auth_value(pcr_handle, auth_value):
+            return
+
+        _unsupported("pcr_set_auth_value")
 
     def pcr_reset(
         self,
@@ -3955,11 +3626,15 @@ class ESAPI:
 
         _check_friendly_int(pcr_handle, "pcr_handle", ESYS_TR)
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(lib.Esys_PCR_Reset(self._ctx, pcr_handle, session1, session2, session3))
+        password = self._password_auth(
+            "pcr_reset", pcr_handle, (session1, session2, session3)
+        )
+        if self._ctx.pcr_reset(pcr_handle, password):
+            return
+
+        _unsupported("pcr_reset")
 
     def policy_signed(
         self,
@@ -4020,38 +3695,30 @@ class ESAPI:
                 f"expected expiration to be type int, got {type(expiration)}"
             )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        nonce_tpm_cdata = _get_cdata(nonce_tpm, TPM2B_NONCE, "nonce_tpm")
-        cp_hash_a_cdata = _get_cdata(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
-        policy_ref_cdata = _get_cdata(policy_ref, TPM2B_NONCE, "policy_ref")
-        auth_cdata = _get_cdata(auth, TPMT_SIGNATURE, "auth")
+        nonce_tpm_value = _get_value(nonce_tpm, TPM2B_NONCE, "nonce_tpm")
+        cp_hash_a_value = _get_value(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
+        policy_ref_value = _get_value(policy_ref, TPM2B_NONCE, "policy_ref")
+        auth_value = _get_value(auth, TPMT_SIGNATURE, "auth")
 
-        timeout = ffi.new("TPM2B_TIMEOUT **")
-        policy_ticket = ffi.new("TPMT_TK_AUTH **")
-        _chkrc(
-            lib.Esys_PolicySigned(
-                self._ctx,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.policy_signed(
                 auth_object,
                 policy_session,
-                session1,
-                session2,
-                session3,
-                nonce_tpm_cdata,
-                cp_hash_a_cdata,
-                policy_ref_cdata,
+                nonce_tpm_value,
+                cp_hash_a_value,
+                policy_ref_value,
                 expiration,
-                auth_cdata,
-                timeout,
-                policy_ticket,
+                auth_value,
             )
-        )
-        return (
-            TPM2B_TIMEOUT(_get_dptr(timeout, lib.Esys_Free)),
-            TPMT_TK_AUTH(_get_dptr(policy_ticket, lib.Esys_Free)),
-        )
+            if result is not None:
+                return (
+                    TPM2B_TIMEOUT(result[0]),
+                    TPMT_TK_AUTH(result[1]),
+                )
+
+        _unsupported("policy_signed")
 
     def policy_secret(
         self,
@@ -4110,35 +3777,28 @@ class ESAPI:
 
         _check_handle_type(auth_handle, "auth_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        nonce_tPM_cdata = _get_cdata(nonce_tpm, TPM2B_NONCE, "nonce_tpm")
-        cp_hash_a_cdata = _get_cdata(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
-        policy_ref_cdata = _get_cdata(policy_ref, TPM2B_NONCE, "policy_ref")
+        nonce_tPM_value = _get_value(nonce_tpm, TPM2B_NONCE, "nonce_tpm")
+        cp_hash_a_value = _get_value(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
+        policy_ref_value = _get_value(policy_ref, TPM2B_NONCE, "policy_ref")
 
-        timeout = ffi.new("TPM2B_TIMEOUT **")
-        policy_ticket = ffi.new("TPMT_TK_AUTH **")
-        _chkrc(
-            lib.Esys_PolicySecret(
-                self._ctx,
-                auth_handle,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                nonce_tPM_cdata,
-                cp_hash_a_cdata,
-                policy_ref_cdata,
-                expiration,
-                timeout,
-                policy_ticket,
-            )
+        password = self._password_auth(
+            "policy_secret", auth_handle, (session1, session2, session3)
         )
+        result = self._ctx.policy_secret(
+            auth_handle,
+            policy_session,
+            nonce_tPM_value,
+            cp_hash_a_value,
+            policy_ref_value,
+            expiration,
+            password,
+        )
+        _require_result(result, "policy_secret")
         return (
-            TPM2B_TIMEOUT(_get_dptr(timeout, lib.Esys_Free)),
-            TPMT_TK_AUTH(_get_dptr(policy_ticket, lib.Esys_Free)),
+            TPM2B_TIMEOUT(result[0]),
+            TPMT_TK_AUTH(result[1]),
         )
 
     def policy_ticket(
@@ -4184,30 +3844,29 @@ class ESAPI:
         """
         _check_handle_type(policy_session, "policy_session")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        timeout_cdata = _get_cdata(timeout, TPM2B_TIMEOUT, "timeout")
-        cp_hash_a_cdata = _get_cdata(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
-        policy_ref_cdata = _get_cdata(policy_ref, TPM2B_NONCE, "policy_ref")
-        auth_name_cdata = _get_cdata(auth_name, TPM2B_NAME, "auth_name")
-        ticket_cdata = _get_cdata(ticket, TPMT_TK_AUTH, "ticket")
+        timeout_value = _get_value(timeout, TPM2B_TIMEOUT, "timeout")
+        cp_hash_a_value = _get_value(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
+        policy_ref_value = _get_value(policy_ref, TPM2B_NONCE, "policy_ref")
+        auth_name_value = _get_value(auth_name, TPM2B_NAME, "auth_name")
+        ticket_value = _get_value(ticket, TPMT_TK_AUTH, "ticket")
 
-        _chkrc(
-            lib.Esys_PolicyTicket(
-                self._ctx,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                timeout_cdata,
-                cp_hash_a_cdata,
-                policy_ref_cdata,
-                auth_name_cdata,
-                ticket_cdata,
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyTicket,
+            policy_session,
+            (session1, session2, session3),
+            (
+                (timeout_value, "TPM2B_TIMEOUT"),
+                (cp_hash_a_value, "TPM2B_DIGEST"),
+                (policy_ref_value, "TPM2B_NONCE"),
+                (auth_name_value, "TPM2B_NAME"),
+                (ticket_value, "TPMT_TK_AUTH"),
+            ),
+        ):
+            return
+
+        _unsupported("policy_ticket")
 
     def policy_or(
         self,
@@ -4242,22 +3901,19 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        p_hash_list_cdata = _get_cdata(p_hash_list, TPML_DIGEST, "p_hash_list")
+        p_hash_list_value = _get_value(p_hash_list, TPML_DIGEST, "p_hash_list")
 
-        _chkrc(
-            lib.Esys_PolicyOR(
-                self._ctx,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                p_hash_list_cdata,
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyOR,
+            policy_session,
+            (session1, session2, session3),
+            ((p_hash_list_value, "TPML_DIGEST"),),
+        ):
+            return
+
+        _unsupported("policy_or")
 
     def policy_pcr(
         self,
@@ -4295,26 +3951,28 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        pcr_digest_cdata = _get_cdata(
+        pcr_digest_value = _get_value(
             pcr_digest, TPM2B_DIGEST, "pcr_digest", allow_none=True
         )
-        pcrs_cdata = _get_cdata(pcrs, TPML_PCR_SELECTION, "pcrs")
+        pcrs_value = _get_value(pcrs, TPML_PCR_SELECTION, "pcrs")
 
-        _chkrc(
-            lib.Esys_PolicyPCR(
-                self._ctx,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                pcr_digest_cdata,
-                pcrs_cdata,
-            )
+        pure_pcr_digest = (
+            TPM2B_DIGEST() if pcr_digest_value is None else pcr_digest_value
         )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyPCR,
+            policy_session,
+            (session1, session2, session3),
+            (
+                (pure_pcr_digest, "TPM2B_DIGEST"),
+                (pcrs_value, "TPML_PCR_SELECTION"),
+            ),
+        ):
+            return
+
+        _unsupported("policy_pcr")
 
     def policy_locality(
         self,
@@ -4349,9 +4007,7 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         if not isinstance(locality, int):
             raise TypeError(
@@ -4366,11 +4022,15 @@ class ESAPI:
                 f"Expected locality to be in range of 1 - 255, got {locality}"
             )
 
-        _chkrc(
-            lib.Esys_PolicyLocality(
-                self._ctx, policy_session, session1, session2, session3, locality
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyLocality,
+            policy_session,
+            (session1, session2, session3),
+            raw=bytes((locality,)),
+        ):
+            return
+
+        _unsupported("policy_locality")
 
     def policy_nv(
         self,
@@ -4415,31 +4075,30 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        operand_b_cdata = _get_cdata(operand_b, TPM2B_OPERAND, "operand_b")
+        operand_b_value = _get_value(operand_b, TPM2B_OPERAND, "operand_b")
 
         _check_friendly_int(operation, "operation", TPM2_EO)
 
         if not isinstance(offset, int):
             raise TypeError(f"Expected offset to be of type int, got {type(offset)}")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyNV(
-                self._ctx,
-                auth_handle,
-                nv_index,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                operand_b_cdata,
-                offset,
-                operation,
-            )
+        password = self._password_auth(
+            "policy_nv", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.policy_nv(
+            TPM2_CC.PolicyNV,
+            auth_handle,
+            nv_index,
+            policy_session,
+            ((operand_b_value, "TPM2B_OPERAND"),),
+            struct.pack(">HH", offset, int(operation)),
+            password,
+        ):
+            return
+
+        _unsupported("policy_nv")
 
     def policy_counter_timer(
         self,
@@ -4479,29 +4138,25 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        operand_b_cdata = _get_cdata(operand_b, TPM2B_OPERAND, "operand_b")
+        operand_b_value = _get_value(operand_b, TPM2B_OPERAND, "operand_b")
 
         _check_friendly_int(operation, "operation", TPM2_EO)
 
         if not isinstance(offset, int):
             raise TypeError(f"Expected offset to be of type int, got {type(offset)}")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyCounterTimer(
-                self._ctx,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                operand_b_cdata,
-                offset,
-                operation,
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyCounterTimer,
+            policy_session,
+            (session1, session2, session3),
+            ((operand_b_value, "TPM2B_OPERAND"),),
+            struct.pack(">HH", offset, int(operation)),
+        ):
+            return
+
+        _unsupported("policy_counter_timer")
 
     def policy_command_code(
         self,
@@ -4535,16 +4190,18 @@ class ESAPI:
         """
 
         _check_handle_type(policy_session, "policy_session")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
         _check_friendly_int(code, "code", TPM2_CC)
 
-        _chkrc(
-            lib.Esys_PolicyCommandCode(
-                self._ctx, policy_session, session1, session2, session3, code
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyCommandCode,
+            policy_session,
+            (session1, session2, session3),
+            raw=int(code).to_bytes(4, "big"),
+        ):
+            return
+
+        _unsupported("policy_command_code")
 
     def policy_physical_presence(
         self,
@@ -4576,15 +4233,16 @@ class ESAPI:
         """
 
         _check_handle_type(policy_session, "policy_session")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyPhysicalPresence(
-                self._ctx, policy_session, session1, session2, session3
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyPhysicalPresence,
+            policy_session,
+            (session1, session2, session3),
+        ):
+            return
+
+        _unsupported("policy_physical_presence")
 
     def policy_cp_hash(
         self,
@@ -4619,17 +4277,19 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        cp_hash_a_cdata = _get_cdata(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
+        cp_hash_a_value = _get_value(cp_hash_a, TPM2B_DIGEST, "cp_hash_a")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyCpHash(
-                self._ctx, policy_session, session1, session2, session3, cp_hash_a_cdata
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyCpHash,
+            policy_session,
+            (session1, session2, session3),
+            ((cp_hash_a_value, "TPM2B_DIGEST"),),
+        ):
+            return
+
+        _unsupported("policy_cp_hash")
 
     def policy_name_hash(
         self,
@@ -4663,17 +4323,19 @@ class ESAPI:
         """
         _check_handle_type(policy_session, "policy_session")
 
-        name_hash_cdata = _get_cdata(name_hash, TPM2B_DIGEST, "name_hash")
+        name_hash_value = _get_value(name_hash, TPM2B_DIGEST, "name_hash")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyNameHash(
-                self._ctx, policy_session, session1, session2, session3, name_hash_cdata
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyNameHash,
+            policy_session,
+            (session1, session2, session3),
+            ((name_hash_value, "TPM2B_DIGEST"),),
+        ):
+            return
+
+        _unsupported("policy_name_hash")
 
     def policy_duplication_select(
         self,
@@ -4713,8 +4375,8 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        object_name_cdata = _get_cdata(object_name, TPM2B_NAME, "object_name")
-        new_parent_name_cdata = _get_cdata(
+        object_name_value = _get_value(object_name, TPM2B_NAME, "object_name")
+        new_parent_name_value = _get_value(
             new_parent_name, TPM2B_NAME, "new_parent_name"
         )
 
@@ -4723,22 +4385,21 @@ class ESAPI:
                 f"Expected include_object to be type bool, got {type(include_object)}"
             )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyDuplicationSelect(
-                self._ctx,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                object_name_cdata,
-                new_parent_name_cdata,
-                include_object,
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyDuplicationSelect,
+            policy_session,
+            (session1, session2, session3),
+            (
+                (object_name_value, "TPM2B_NAME"),
+                (new_parent_name_value, "TPM2B_NAME"),
+            ),
+            bytes((include_object,)),
+        ):
+            return
+
+        _unsupported("policy_duplication_select")
 
     def policy_authorize(
         self,
@@ -4780,30 +4441,29 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        approved_policy_cdata = _get_cdata(
+        approved_policy_value = _get_value(
             approved_policy, TPM2B_DIGEST, "approved_policy"
         )
-        policy_ref_cdata = _get_cdata(policy_ref, TPM2B_NONCE, "policy_ref")
-        key_sign_cdata = _get_cdata(key_sign, TPM2B_NAME, "key_sign")
-        check_ticket_cdata = _get_cdata(check_ticket, TPMT_TK_VERIFIED, "check_ticket")
+        policy_ref_value = _get_value(policy_ref, TPM2B_NONCE, "policy_ref")
+        key_sign_value = _get_value(key_sign, TPM2B_NAME, "key_sign")
+        check_ticket_value = _get_value(check_ticket, TPMT_TK_VERIFIED, "check_ticket")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyAuthorize(
-                self._ctx,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                approved_policy_cdata,
-                policy_ref_cdata,
-                key_sign_cdata,
-                check_ticket_cdata,
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyAuthorize,
+            policy_session,
+            (session1, session2, session3),
+            (
+                (approved_policy_value, "TPM2B_DIGEST"),
+                (policy_ref_value, "TPM2B_NONCE"),
+                (key_sign_value, "TPM2B_NAME"),
+                (check_ticket_value, "TPMT_TK_VERIFIED"),
+            ),
+        ):
+            return
+
+        _unsupported("policy_authorize")
 
     def policy_auth_value(
         self,
@@ -4835,15 +4495,15 @@ class ESAPI:
         """
 
         _check_handle_type(policy_session, "policy_session")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyAuthValue(
-                self._ctx, policy_session, session1, session2, session3
-            )
-        )
+        if all(
+            command_session == ESYS_TR.NONE
+            for command_session in (session1, session2, session3)
+        ) and self._ctx.policy_auth_value(policy_session):
+            return
+
+        _unsupported("policy_auth_value")
 
     def policy_password(
         self,
@@ -4875,15 +4535,15 @@ class ESAPI:
         """
 
         _check_handle_type(policy_session, "policy_session")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyPassword(
-                self._ctx, policy_session, session1, session2, session3
-            )
-        )
+        if all(
+            command_session == ESYS_TR.NONE
+            for command_session in (session1, session2, session3)
+        ) and self._ctx.policy_password(policy_session):
+            return
+
+        _unsupported("policy_password")
 
     def policy_get_digest(
         self,
@@ -4917,17 +4577,17 @@ class ESAPI:
         TPM Command: TPM2_PolicyGetDigest
         """
         _check_handle_type(policy_session, "policy_session")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        policy_digest = ffi.new("TPM2B_DIGEST **")
-        _chkrc(
-            lib.Esys_PolicyGetDigest(
-                self._ctx, policy_session, session1, session2, session3, policy_digest
-            )
-        )
-        return TPM2B_DIGEST(_get_dptr(policy_digest, lib.Esys_Free))
+        if all(
+            command_session == ESYS_TR.NONE
+            for command_session in (session1, session2, session3)
+        ):
+            digest = self._ctx.policy_get_digest(policy_session)
+            if digest is not None:
+                return TPM2B_DIGEST(digest)
+
+        _unsupported("policy_get_digest")
 
     def policy_nv_written(
         self,
@@ -4967,15 +4627,17 @@ class ESAPI:
                 f"Expected written_set to be type bool, got {type(written_set)}"
             )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyNvWritten(
-                self._ctx, policy_session, session1, session2, session3, written_set
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyNvWritten,
+            policy_session,
+            (session1, session2, session3),
+            raw=bytes((written_set,)),
+        ):
+            return
+
+        _unsupported("policy_nv_written")
 
     def policy_template(
         self,
@@ -5010,22 +4672,19 @@ class ESAPI:
 
         _check_handle_type(policy_session, "policy_session")
 
-        template_hash_cdata = _get_cdata(template_hash, TPM2B_DIGEST, "template_hash")
+        template_hash_value = _get_value(template_hash, TPM2B_DIGEST, "template_hash")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyTemplate(
-                self._ctx,
-                policy_session,
-                session1,
-                session2,
-                session3,
-                template_hash_cdata,
-            )
-        )
+        if self._pure_policy_command(
+            TPM2_CC.PolicyTemplate,
+            policy_session,
+            (session1, session2, session3),
+            ((template_hash_value, "TPM2B_DIGEST"),),
+        ):
+            return
+
+        _unsupported("policy_template")
 
     def policy_authorize_nv(
         self,
@@ -5067,21 +4726,23 @@ class ESAPI:
         _check_handle_type(nv_index, "nv_index")
         _check_handle_type(policy_session, "policy_session")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_PolicyAuthorizeNV(
-                self._ctx,
-                auth_handle,
-                nv_index,
-                policy_session,
-                session1,
-                session2,
-                session3,
-            )
+        password = self._password_auth(
+            "policy_authorize_nv", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.policy_nv(
+            TPM2_CC.PolicyAuthorizeNV,
+            auth_handle,
+            nv_index,
+            policy_session,
+            (),
+            b"",
+            password,
+        ):
+            return
+
+        _unsupported("policy_authorize_nv")
 
     def create_primary(
         self,
@@ -5132,11 +4793,9 @@ class ESAPI:
         TPM Command: TPM2_CreatePrimary
         """
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        in_public_cdata = _get_cdata(
+        in_public_value = _get_value(
             in_public,
             TPM2B_PUBLIC,
             "in_public",
@@ -5145,44 +4804,33 @@ class ESAPI:
 
         if in_sensitive is None:
             in_sensitive = TPM2B_SENSITIVE_CREATE()
-        in_sensitive_cdata = _get_cdata(
+        in_sensitive_value = _get_value(
             in_sensitive, TPM2B_SENSITIVE_CREATE, "in_sensitive"
         )
-        outside_info_cdata = _get_cdata(outside_info, TPM2B_DATA, "outside_info")
-        creation_pCR_cdata = _get_cdata(
+        outside_info_value = _get_value(outside_info, TPM2B_DATA, "outside_info")
+        creation_pCR_value = _get_value(
             creation_pcr, TPML_PCR_SELECTION, "creation_pcr"
         )
 
-        object_handle = ffi.new("ESYS_TR *")
-        out_public = ffi.new("TPM2B_PUBLIC **")
-        creation_data = ffi.new("TPM2B_CREATION_DATA **")
-        creation_hash = ffi.new("TPM2B_DIGEST **")
-        creation_ticket = ffi.new("TPMT_TK_CREATION **")
-        _chkrc(
-            lib.Esys_CreatePrimary(
-                self._ctx,
-                primary_handle,
-                session1,
-                session2,
-                session3,
-                in_sensitive_cdata,
-                in_public_cdata,
-                outside_info_cdata,
-                creation_pCR_cdata,
-                object_handle,
-                out_public,
-                creation_data,
-                creation_hash,
-                creation_ticket,
-            )
+        password_auth = self._password_auth(
+            "create_primary", primary_handle, (session1, session2, session3)
         )
-
+        result = self._ctx.create_primary(
+            primary_handle,
+            in_sensitive_value,
+            in_public_value,
+            outside_info_value,
+            creation_pCR_value,
+            password_auth,
+        )
+        _require_result(result, "create_primary")
+        handle, public, creation_data, creation_hash, ticket = result
         return (
-            ESYS_TR(object_handle[0], ectx=self),
-            TPM2B_PUBLIC(_cdata=_get_dptr(out_public, lib.Esys_Free)),
-            TPM2B_CREATION_DATA(_cdata=_get_dptr(creation_data, lib.Esys_Free)),
-            TPM2B_DIGEST(_cdata=_get_dptr(creation_hash, lib.Esys_Free)),
-            TPMT_TK_CREATION(_cdata=_get_dptr(creation_ticket, lib.Esys_Free)),
+            ESYS_TR(handle, ectx=self),
+            TPM2B_PUBLIC(public),
+            TPM2B_CREATION_DATA(creation_data),
+            TPM2B_DIGEST(creation_hash),
+            TPMT_TK_CREATION(ticket),
         )
 
     def hierarchy_control(
@@ -5239,15 +4887,18 @@ class ESAPI:
         if not isinstance(state, bool):
             raise TypeError(f"Expected state to be a bool, got {type(state)}")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_HierarchyControl(
-                self._ctx, auth_handle, session1, session2, session3, enable, state
-            )
-        )
+        wire_enable = self._ctx._resource_handle(enable)
+        if wire_enable is not None and self._pure_password_command(
+            TPM2_CC.HierarchyControl,
+            auth_handle,
+            (session1, session2, session3),
+            int(wire_enable).to_bytes(4, "big") + bytes((state,)),
+        ):
+            return
+
+        _unsupported("hierarchy_control")
 
     def set_primary_policy(
         self,
@@ -5288,24 +4939,23 @@ class ESAPI:
             "auth_handle",
             expected=(ESYS_TR.ENDORSEMENT, ESYS_TR.OWNER, ESYS_TR.PLATFORM),
         )
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        auth_policy_cdata = _get_cdata(auth_policy, TPM2B_DIGEST, "auth_policy")
+        auth_policy_value = _get_value(auth_policy, TPM2B_DIGEST, "auth_policy")
         _check_friendly_int(hash_alg, "hash_alg", TPM2_ALG)
 
-        _chkrc(
-            lib.Esys_SetPrimaryPolicy(
-                self._ctx,
-                auth_handle,
-                session1,
-                session2,
-                session3,
-                auth_policy_cdata,
-                hash_alg,
-            )
+        password = self._password_auth(
+            "set_primary_policy", auth_handle, (session1, session2, session3)
         )
+        result = self._ctx.hierarchy_fields(
+            TPM2_CC.SetPrimaryPolicy,
+            auth_handle,
+            ((auth_policy_value, "TPM2B_DIGEST"),),
+            password,
+            raw=int(hash_alg).to_bytes(2, "big"),
+        )
+        _require_result(result, "set_primary_policy")
+        return
 
     def change_pps(
         self,
@@ -5338,11 +4988,15 @@ class ESAPI:
 
         _check_handle_type(auth_handle, "auth_handle", expected=(ESYS_TR.PLATFORM,))
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(lib.Esys_ChangePPS(self._ctx, auth_handle, session1, session2, session3))
+        if self._pure_password_command(
+            TPM2_CC.ChangePPS,
+            auth_handle,
+            (session1, session2, session3),
+        ):
+            return
+        _unsupported("change_pps")
 
     def change_eps(
         self,
@@ -5375,11 +5029,15 @@ class ESAPI:
 
         _check_handle_type(auth_handle, "auth_handle", expected=(ESYS_TR.PLATFORM,))
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(lib.Esys_ChangeEPS(self._ctx, auth_handle, session1, session2, session3))
+        if self._pure_password_command(
+            TPM2_CC.ChangeEPS,
+            auth_handle,
+            (session1, session2, session3),
+        ):
+            return
+        _unsupported("change_eps")
 
     def clear(
         self,
@@ -5413,11 +5071,15 @@ class ESAPI:
             auth_handle, "auth_handle", expected=(ESYS_TR.PLATFORM, ESYS_TR.LOCKOUT)
         )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(lib.Esys_Clear(self._ctx, auth_handle, session1, session2, session3))
+        if self._pure_password_command(
+            TPM2_CC.Clear,
+            auth_handle,
+            (session1, session2, session3),
+        ):
+            return
+        _unsupported("clear")
 
     def clear_control(
         self,
@@ -5452,18 +5114,19 @@ class ESAPI:
 
         _check_handle_type(auth, "auth", expected=(ESYS_TR.PLATFORM, ESYS_TR.LOCKOUT))
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
         if not isinstance(disable, bool):
             raise TypeError(f"Expected disable to be a bool, got {type(disable)}")
 
-        _chkrc(
-            lib.Esys_ClearControl(
-                self._ctx, auth, session1, session2, session3, disable
-            )
-        )
+        if self._pure_password_command(
+            TPM2_CC.ClearControl,
+            auth,
+            (session1, session2, session3),
+            bytes((disable,)),
+        ):
+            return
+        _unsupported("clear_control")
 
     def hierarchy_change_auth(
         self,
@@ -5507,17 +5170,29 @@ class ESAPI:
             ),
         )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        new_auth_cdata = _get_cdata(new_auth, TPM2B_AUTH, "new_auth")
+        new_auth_value = _get_value(new_auth, TPM2B_AUTH, "new_auth")
 
-        _chkrc(
-            lib.Esys_HierarchyChangeAuth(
-                self._ctx, auth_handle, session1, session2, session3, new_auth_cdata
-            )
-        )
+        if session2 == ESYS_TR.NONE and session3 == ESYS_TR.NONE:
+            if session1 == ESYS_TR.PASSWORD:
+                password_auth = self._ctx.password_auth(
+                    auth_handle, (session1, session2, session3)
+                )
+                if password_auth is not None:
+                    result = self._ctx.command(
+                        TPM2_CC.HierarchyChangeAuth,
+                        handles=(auth_handle,),
+                        fields=((new_auth_value, "TPM2B_AUTH"),),
+                        auth_values=(password_auth,),
+                    )
+                    if result is not None:
+                        self._ctx.set_auth(auth_handle, new_auth)
+                        return
+            elif self._ctx.hierarchy_change_auth(auth_handle, new_auth_value, session1):
+                return
+
+        _unsupported("hierarchy_change_auth")
 
     def dictionary_attack_lock_reset(
         self,
@@ -5549,14 +5224,14 @@ class ESAPI:
         """
 
         _check_handle_type(lock_handle, "lock_handle", expected=(ESYS_TR.LOCKOUT,))
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_DictionaryAttackLockReset(
-                self._ctx, lock_handle, session1, session2, session3
-            )
-        )
+        _check_session_types(session1, session2, session3)
+        if self._pure_password_command(
+            TPM2_CC.DictionaryAttackLockReset,
+            lock_handle,
+            (session1, session2, session3),
+        ):
+            return
+        _unsupported("dictionary_attack_lock_reset")
 
     def dictionary_attack_parameters(
         self,
@@ -5610,21 +5285,18 @@ class ESAPI:
             )
 
         _check_handle_type(lock_handle, "lock_handle", expected=(ESYS_TR.LOCKOUT,))
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_DictionaryAttackParameters(
-                self._ctx,
-                lock_handle,
-                session1,
-                session2,
-                session3,
-                new_max_tries,
-                new_recovery_time,
-                lockout_recovery,
-            )
+        _check_session_types(session1, session2, session3)
+        parameters = struct.pack(
+            ">III", new_max_tries, new_recovery_time, lockout_recovery
         )
+        if self._pure_password_command(
+            TPM2_CC.DictionaryAttackParameters,
+            lock_handle,
+            (session1, session2, session3),
+            parameters,
+        ):
+            return
+        _unsupported("dictionary_attack_parameters")
 
     def pp_commands(
         self,
@@ -5662,22 +5334,23 @@ class ESAPI:
         """
 
         _check_handle_type(auth, "auth", expected=(ESYS_TR.PLATFORM,))
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        set_list_cdata = _get_cdata(set_list, TPML_CC, "set_list")
-        clear_list_cdata = _get_cdata(clear_list, TPML_CC, "clear_list")
-        _chkrc(
-            lib.Esys_PP_Commands(
-                self._ctx,
-                auth,
-                session1,
-                session2,
-                session3,
-                set_list_cdata,
-                clear_list_cdata,
-            )
+        _check_session_types(session1, session2, session3)
+        set_list_value = _get_value(set_list, TPML_CC, "set_list")
+        clear_list_value = _get_value(clear_list, TPML_CC, "clear_list")
+        password = self._password_auth(
+            "pp_commands", auth, (session1, session2, session3)
         )
+        result = self._ctx.hierarchy_fields(
+            TPM2_CC.PP_Commands,
+            auth,
+            (
+                (set_list_value, "TPML_CC"),
+                (clear_list_value, "TPML_CC"),
+            ),
+            password,
+        )
+        _require_result(result, "pp_commands")
+        return
 
     def set_algorithm_set(
         self,
@@ -5712,14 +5385,15 @@ class ESAPI:
         """
 
         _check_handle_type(auth_handle, "auth_handle", expected=(ESYS_TR.PLATFORM,))
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_SetAlgorithmSet(
-                self._ctx, auth_handle, session1, session2, session3, algorithm_set
-            )
-        )
+        _check_session_types(session1, session2, session3)
+        if self._pure_password_command(
+            TPM2_CC.SetAlgorithmSet,
+            auth_handle,
+            (session1, session2, session3),
+            int(algorithm_set).to_bytes(4, "big"),
+        ):
+            return
+        _unsupported("set_algorithm_set")
 
     def field_upgrade_start(
         self,
@@ -5760,27 +5434,25 @@ class ESAPI:
 
         _check_handle_type(authorization, "authorization")
         _check_handle_type(key_handle, "key_handle")
-        fu_digest_cdata = _get_cdata(fu_digest, TPM2B_DIGEST, "fu_digest")
-        manifest_signature_cdata = _get_cdata(
+        fu_digest_value = _get_value(fu_digest, TPM2B_DIGEST, "fu_digest")
+        manifest_signature_value = _get_value(
             manifest_signature, TPMT_SIGNATURE, "manifest_signature"
         )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_FieldUpgradeStart(
-                self._ctx,
-                authorization,
-                key_handle,
-                session1,
-                session2,
-                session3,
-                fu_digest_cdata,
-                manifest_signature_cdata,
-            )
+        password = self._password_auth(
+            "field_upgrade_start", authorization, (session1, session2, session3)
         )
+        result = self._ctx.field_upgrade_start(
+            authorization,
+            key_handle,
+            fu_digest_value,
+            manifest_signature_value,
+            password,
+        )
+        _require_result(result, "field_upgrade_start")
+        return
 
     def field_upgrade_data(
         self,
@@ -5815,29 +5487,16 @@ class ESAPI:
         TPM Command: TPM2_FieldUpgradeData
         """
 
-        fu_data_cdata = _get_cdata(fu_data, TPM2B_MAX_BUFFER, "fu_data")
+        fu_data_value = _get_value(fu_data, TPM2B_MAX_BUFFER, "fu_data")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        next_digest = ffi.new("TPMT_HA **")
-        first_digest = ffi.new("TPMT_HA **")
-        _chkrc(
-            lib.Esys_FieldUpgradeData(
-                self._ctx,
-                session1,
-                session2,
-                session3,
-                fu_data_cdata,
-                next_digest,
-                first_digest,
-            )
-        )
-        return (
-            TPMT_HA(_get_dptr(next_digest, lib.Esys_Free)),
-            TPMT_HA(_get_dptr(first_digest, lib.Esys_Free)),
-        )
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.field_upgrade_data(fu_data_value)
+            if result is not None:
+                return TPMT_HA(result[0]), TPMT_HA(result[1])
+
+        _unsupported("field_upgrade_data")
 
     def firmware_read(
         self,
@@ -5876,17 +5535,14 @@ class ESAPI:
                 f"Expected sequence_number to be an int, got {type(sequence_number)}"
             )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        fu_data = ffi.new("TPM2B_MAX_BUFFER **")
-        _chkrc(
-            lib.Esys_FirmwareRead(
-                self._ctx, session1, session2, session3, sequence_number, fu_data
-            )
-        )
-        return TPM2B_MAX_BUFFER(_get_dptr(fu_data, lib.Esys_Free))
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.firmware_read(sequence_number)
+            if result is not None:
+                return TPM2B_MAX_BUFFER(result[0])
+
+        _unsupported("firmware_read")
 
     def context_save(self, save_handle: ESYS_TR) -> TPMS_CONTEXT:
         """Invoke the TPM2_ContextSave command.
@@ -5912,9 +5568,7 @@ class ESAPI:
         """
 
         _check_handle_type(save_handle, "save_handle")
-        context = ffi.new("TPMS_CONTEXT **")
-        _chkrc(lib.Esys_ContextSave(self._ctx, save_handle, context))
-        return TPMS_CONTEXT(_get_dptr(context, lib.Esys_Free))
+        return TPMS_CONTEXT(self._ctx.context_save(save_handle))
 
     def context_load(self, context: TPMS_CONTEXT) -> ESYS_TR:
         """Invoke the TPM2_ContextLoad command.
@@ -5939,11 +5593,9 @@ class ESAPI:
         TPM Command: TPM2_ContextLoad
         """
 
-        context_cdata = _get_cdata(context, TPMS_CONTEXT, "context")
-        loaded_handle = ffi.new("ESYS_TR *")
-        _chkrc(lib.Esys_ContextLoad(self._ctx, context_cdata, loaded_handle))
-
-        return ESYS_TR(loaded_handle[0], ectx=self)
+        context_value = _get_value(context, TPMS_CONTEXT, "context")
+        result = self._ctx.context_load(context_value)
+        return ESYS_TR(result, ectx=self)
 
     def flush_context(self, flush_handle: ESYS_TR) -> None:
         """Invoke the TPM2_FlushContext command.
@@ -5965,7 +5617,9 @@ class ESAPI:
         """
 
         _check_handle_type(flush_handle, "flush_handle")
-        _chkrc(lib.Esys_FlushContext(self._ctx, flush_handle))
+        if self._ctx.flush_context(flush_handle):
+            return
+        _unsupported("flush_context")
 
     def evict_control(
         self,
@@ -6007,25 +5661,16 @@ class ESAPI:
         _check_handle_type(auth, "auth", expected=(ESYS_TR.OWNER, ESYS_TR.PLATFORM))
         _check_handle_type(object_handle, "object_handle")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        new_object_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_EvictControl(
-                self._ctx,
-                auth,
-                object_handle,
-                session1,
-                session2,
-                session3,
-                persistent_handle,
-                new_object_handle,
-            )
+        password = self._password_auth(
+            "evict_control", auth, (session1, session2, session3)
         )
-
-        return ESYS_TR(new_object_handle[0])
+        result = self._ctx.evict_control(
+            auth, object_handle, persistent_handle, password
+        )
+        _require_result(result, "evict_control")
+        return ESYS_TR(result, ectx=self)
 
     def read_clock(
         self,
@@ -6055,15 +5700,12 @@ class ESAPI:
 
         TPM Command: TPM2_ReadClock
         """
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        current_time = ffi.new("TPMS_TIME_INFO **")
-        _chkrc(
-            lib.Esys_ReadClock(self._ctx, session1, session2, session3, current_time)
-        )
-        return TPMS_TIME_INFO(_get_dptr(current_time, lib.Esys_Free))
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            return TPMS_TIME_INFO(self._ctx.read_clock())
+
+        _unsupported("read_clock")
 
     def clock_set(
         self,
@@ -6100,13 +5742,16 @@ class ESAPI:
         if not isinstance(new_time, int):
             raise TypeError(f"Expected new_time to be an int, got {type(new_time)}")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_ClockSet(self._ctx, auth, session1, session2, session3, new_time)
-        )
+        if self._pure_password_command(
+            TPM2_CC.ClockSet,
+            auth,
+            (session1, session2, session3),
+            struct.pack(">Q", new_time),
+        ):
+            return
+        _unsupported("clock_set")
 
     def clock_rate_adjust(
         self,
@@ -6143,15 +5788,16 @@ class ESAPI:
 
         _check_friendly_int(rate_adjust, "rate_adjustvarname", TPM2_CLOCK)
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_ClockRateAdjust(
-                self._ctx, auth, session1, session2, session3, rate_adjust
-            )
-        )
+        if self._pure_password_command(
+            TPM2_CC.ClockRateAdjust,
+            auth,
+            (session1, session2, session3),
+            struct.pack(">b", int(rate_adjust)),
+        ):
+            return
+        _unsupported("clock_rate_adjust")
 
     def get_capability(
         self,
@@ -6200,29 +5846,24 @@ class ESAPI:
                 f"Expected property_count to be an int, got {type(property_count)}"
             )
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        more_data = ffi.new("TPMI_YES_NO *")
-        capability_data = ffi.new("TPMS_CAPABILITY_DATA **")
-        _chkrc(
-            lib.Esys_GetCapability(
-                self._ctx,
-                session1,
-                session2,
-                session3,
-                capability,
-                prop,
-                property_count,
-                more_data,
-                capability_data,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            more_data, capability_data = self._ctx.get_capability(
+                capability, prop, property_count
             )
-        )
-        return (
-            bool(more_data[0]),
-            TPMS_CAPABILITY_DATA(_get_dptr(capability_data, lib.Esys_Free)),
-        )
+            return more_data, TPMS_CAPABILITY_DATA(capability_data)
+        if (
+            session1 not in (ESYS_TR.NONE, ESYS_TR.PASSWORD)
+            and session2 == ESYS_TR.NONE
+            and session3 == ESYS_TR.NONE
+        ):
+            more_data, capability_data = self._ctx.get_capability(
+                capability, prop, property_count, session1
+            )
+            return more_data, TPMS_CAPABILITY_DATA(capability_data)
+
+        _unsupported("get_capability")
 
     def ac_get_capability(
         self,
@@ -6259,38 +5900,21 @@ class ESAPI:
 
         TPM Command: TPM2_AC_GetCapability
         """
-        if not _lib_version_atleast("tss2-esys", "4.0.0"):
-            raise NotImplementedError("MAC api not supported below ESAPI v4")
-
         _check_friendly_int(capability, "capability", TPM_AT)
 
         if not isinstance(count, int):
             raise TypeError(f"Expected count to be an int, got {type(prop)}")
 
         _check_handle_type(ac, "ac")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        more_data = ffi.new("TPMI_YES_NO *")
-        capability_data = ffi.new("TPML_AC_CAPABILITIES **")
-        _chkrc(
-            lib.Esys_AC_GetCapability(
-                self._ctx,
-                session1,
-                session2,
-                session3,
-                ac,
-                capability,
-                count,
-                more_data,
-                capability_data,
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            more_data, capability_data = self._ctx.ac_get_capability(
+                ac, capability, count
             )
-        )
-        return (
-            bool(more_data[0]),
-            TPML_AC_CAPABILITIES(_get_dptr(capability_data, lib.Esys_Free)),
-        )
+            return more_data, TPML_AC_CAPABILITIES(capability_data)
+
+        _unsupported("ac_get_capability")
 
     def ac_send(
         self,
@@ -6330,32 +5954,17 @@ class ESAPI:
         TPM Command: TPM2_AC_Send
         """
 
-        if not _lib_version_atleast("tss2-esys", "4.0.0"):
-            raise NotImplementedError("MAC api not supported below ESAPI v4")
-
         _check_handle_type(ac, "ac")
         _check_handle_type(send_object, "send_object")
         _check_handle_type(nv_auth_handle, "nv_auth_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        buffer_cdata = _get_cdata(ac_data_in, TPM2B_MAX_BUFFER, "ac_data_in")
-        ac_data_out = ffi.new("TPMS_AC_OUTPUT **")
-        _chkrc(
-            lib.Esys_AC_Send(
-                self._ctx,
-                send_object,
-                nv_auth_handle,
-                session1,
-                session2,
-                session3,
-                ac,
-                buffer_cdata,
-                ac_data_out,
+        buffer_value = _get_value(ac_data_in, TPM2B_MAX_BUFFER, "ac_data_in")
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            return TPMS_AC_OUTPUT(
+                self._ctx.ac_send(ac, send_object, nv_auth_handle, buffer_value)
             )
-        )
-        return TPMS_AC_OUTPUT(_get_dptr(acDataOut, lib.Esys_Free))
+        _unsupported("ac_send")
 
     def policy_ac_send_select(
         self,
@@ -6399,30 +6008,26 @@ class ESAPI:
         TPM Command: TPM2_Policy_AC_SendSelect
         """
 
-        if not _lib_version_atleast("tss2-esys", "4.0.0"):
-            raise NotImplementedError("MAC api not supported below ESAPI v4")
-
-        object_name_cdata = _get_cdata(object_name, TPM2B_NAME, "object_name")
-        auth_handle_name_cdata = _get_cdata(
+        object_name_value = _get_value(object_name, TPM2B_NAME, "object_name")
+        auth_handle_name_value = _get_value(
             auth_handle_name, TPM2B_NAME, "auth_handle_name"
         )
-        ac_name_cdata = _get_cdata(ac_name, TPM2B_NAME, "ac_name")
+        ac_name_value = _get_value(ac_name, TPM2B_NAME, "ac_name")
         _check_handle_type(policy_session1, "policy_session1")
         _check_handle_type(session2, "session2")
         _check_handle_type(session3, "session3")
 
-        _chkrc(
-            lib.Esys_Policy_AC_SendSelect(
-                self._ctx,
+        if all(session == ESYS_TR.NONE for session in (session2, session3)):
+            self._ctx.policy_ac_send_select(
                 policy_session1,
-                session2,
-                session3,
-                object_name_cdata,
-                auth_handle_name_cdata,
-                ac_name_cdata,
+                object_name_value,
+                auth_handle_name_value,
+                ac_name_value,
                 include_object,
             )
-        )
+            return
+
+        _unsupported("policy_ac_send_select")
 
     def test_parms(
         self,
@@ -6453,12 +6058,12 @@ class ESAPI:
         TPM Command: TPM2_TestParms
         """
 
-        parameters_cdata = _get_cdata(parameters, TPMT_PUBLIC_PARMS, "parameters")
-        _chkrc(
-            lib.Esys_TestParms(
-                self._ctx, session1, session2, session3, parameters_cdata
-            )
-        )
+        parameters_value = _get_value(parameters, TPMT_PUBLIC_PARMS, "parameters")
+        _check_session_types(session1, session2, session3)
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            if self._ctx.test_parms(parameters_value) is not None:
+                return
+        _unsupported("test_parms")
 
     def nv_define_space(
         self,
@@ -6499,26 +6104,22 @@ class ESAPI:
         _check_handle_type(
             auth_handle, "auth_handle", expected=(ESYS_TR.OWNER, ESYS_TR.PLATFORM)
         )
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        auth_cdata = _get_cdata(auth, TPM2B_AUTH, "auth", allow_none=True)
-        public_info_cdata = _get_cdata(public_info, TPM2B_NV_PUBLIC, "public_info")
-        nv_handle = ffi.new("ESYS_TR *")
-        _chkrc(
-            lib.Esys_NV_DefineSpace(
-                self._ctx,
-                auth_handle,
-                session1,
-                session2,
-                session3,
-                auth_cdata,
-                public_info_cdata,
-                nv_handle,
-            )
+        _check_session_types(session1, session2, session3)
+        auth_value = _get_value(auth, TPM2B_AUTH, "auth", allow_none=True)
+        public_info_value = _get_value(public_info, TPM2B_NV_PUBLIC, "public_info")
+        password_auth = self._password_auth(
+            "nv_define_space", auth_handle, (session1, session2, session3)
         )
-
-        return ESYS_TR(nv_handle[0])
+        if auth_value is None:
+            auth_value = TPM2B_AUTH()
+        resource = self._ctx.nv_define_space(
+            auth_handle,
+            auth_value,
+            public_info_value,
+            password_auth,
+        )
+        _require_result(resource, "nv_define_space")
+        return ESYS_TR(resource.esys_handle, ectx=self)
 
     def nv_undefine_space(
         self,
@@ -6553,14 +6154,13 @@ class ESAPI:
 
         _check_handle_type(auth_handle, "auth_handle")
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_NV_UndefineSpace(
-                self._ctx, auth_handle, nv_index, session1, session2, session3
-            )
+        _check_session_types(session1, session2, session3)
+        password_auth = self._password_auth(
+            "nv_undefine_space", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_undefine_space(auth_handle, nv_index, password_auth):
+            return
+        _unsupported("nv_undefine_space")
 
     def nv_undefine_space_special(
         self,
@@ -6595,14 +6195,19 @@ class ESAPI:
 
         _check_handle_type(nv_index, "nv_index")
         _check_handle_type(platform, "platform", expected=(ESYS_TR.PLATFORM,))
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_NV_UndefineSpaceSpecial(
-                self._ctx, nv_index, platform, session1, session2, session3
+        _check_session_types(session1, session2, session3)
+        platform_resource = self._ctx.resources.get(int(platform))
+        if (
+            platform_resource is not None
+            and session1 not in (ESYS_TR.NONE, ESYS_TR.PASSWORD)
+            and session2 == ESYS_TR.PASSWORD
+            and session3 == ESYS_TR.NONE
+            and self._ctx.nv_undefine_space_special(
+                nv_index, platform, session1, platform_resource.auth
             )
-        )
+        ):
+            return
+        _unsupported("nv_undefine_space_special")
 
     def nv_read_public(
         self,
@@ -6638,20 +6243,16 @@ class ESAPI:
         """
 
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        nv_public = ffi.new("TPM2B_NV_PUBLIC **")
-        nv_name = ffi.new("TPM2B_NAME **")
-        _chkrc(
-            lib.Esys_NV_ReadPublic(
-                self._ctx, nv_index, session1, session2, session3, nv_public, nv_name
-            )
-        )
-        return (
-            TPM2B_NV_PUBLIC(_cdata=_get_dptr(nv_public, lib.Esys_Free)),
-            TPM2B_NAME(_cdata=_get_dptr(nv_name, lib.Esys_Free)),
-        )
+        _check_session_types(session1, session2, session3)
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.nv_read_public(nv_index)
+            if result is not None:
+                nv_public, nv_name = result
+                return (
+                    TPM2B_NV_PUBLIC(nv_public),
+                    TPM2B_NAME(nv_name),
+                )
+        _unsupported("nv_read_public")
 
     def nv_write(
         self,
@@ -6692,22 +6293,14 @@ class ESAPI:
             auth_handle = nv_index
         _check_handle_type(nv_index, "nv_index")
         _check_handle_type(auth_handle, "auth_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        data_cdata = _get_cdata(data, TPM2B_MAX_NV_BUFFER, "data")
-        _chkrc(
-            lib.Esys_NV_Write(
-                self._ctx,
-                auth_handle,
-                nv_index,
-                session1,
-                session2,
-                session3,
-                data_cdata,
-                offset,
-            )
+        _check_session_types(session1, session2, session3)
+        data_value = _get_value(data, TPM2B_MAX_NV_BUFFER, "data")
+        password_auth = self._password_auth(
+            "nv_write", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_write(auth_handle, nv_index, data_value, offset, password_auth):
+            return
+        _unsupported("nv_write")
 
     def nv_increment(
         self,
@@ -6744,14 +6337,13 @@ class ESAPI:
             auth_handle = nv_index
         _check_handle_type(auth_handle, "auth_handle")
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_NV_Increment(
-                self._ctx, auth_handle, nv_index, session1, session2, session3
-            )
+        _check_session_types(session1, session2, session3)
+        password_auth = self._password_auth(
+            "nv_increment", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_increment(auth_handle, nv_index, password_auth):
+            return
+        _unsupported("nv_increment")
 
     def nv_extend(
         self,
@@ -6790,21 +6382,14 @@ class ESAPI:
             auth_handle = nv_index
         _check_handle_type(auth_handle, "auth_handle")
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        data_cdata = _get_cdata(data, TPM2B_MAX_NV_BUFFER, "data")
-        _chkrc(
-            lib.Esys_NV_Extend(
-                self._ctx,
-                auth_handle,
-                nv_index,
-                session1,
-                session2,
-                session3,
-                data_cdata,
-            )
+        _check_session_types(session1, session2, session3)
+        data_value = _get_value(data, TPM2B_MAX_NV_BUFFER, "data")
+        password_auth = self._password_auth(
+            "nv_extend", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_extend(auth_handle, nv_index, data_value, password_auth):
+            return
+        _unsupported("nv_extend")
 
     def nv_set_bits(
         self,
@@ -6848,14 +6433,13 @@ class ESAPI:
             raise TypeError(f"Expected bits to be an int, got {type(bits)}")
 
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_NV_SetBits(
-                self._ctx, auth_handle, nv_index, session1, session2, session3, bits
-            )
+        _check_session_types(session1, session2, session3)
+        password_auth = self._password_auth(
+            "nv_set_bits", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_set_bits(auth_handle, nv_index, bits, password_auth):
+            return
+        _unsupported("nv_set_bits")
 
     def nv_write_lock(
         self,
@@ -6892,14 +6476,13 @@ class ESAPI:
             auth_handle = nv_index
         _check_handle_type(auth_handle, "auth_handle")
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_NV_WriteLock(
-                self._ctx, auth_handle, nv_index, session1, session2, session3
-            )
+        _check_session_types(session1, session2, session3)
+        password_auth = self._password_auth(
+            "nv_write_lock", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_write_lock(auth_handle, nv_index, password_auth):
+            return
+        _unsupported("nv_write_lock")
 
     def nv_global_write_lock(
         self,
@@ -6931,14 +6514,13 @@ class ESAPI:
         """
 
         _check_handle_type(auth_handle, "auth_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_NV_GlobalWriteLock(
-                self._ctx, auth_handle, session1, session2, session3
-            )
+        _check_session_types(session1, session2, session3)
+        password_auth = self._password_auth(
+            "nv_global_write_lock", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_global_write_lock(auth_handle, password_auth):
+            return
+        _unsupported("nv_global_write_lock")
 
     def nv_read(
         self,
@@ -6989,25 +6571,16 @@ class ESAPI:
             raise TypeError(f"Expected offset to be an int, got {type(offset)}")
 
         _check_handle_type(auth_handle, "auth_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        data = ffi.new("TPM2B_MAX_NV_BUFFER **")
-        _chkrc(
-            lib.Esys_NV_Read(
-                self._ctx,
-                auth_handle,
-                nv_index,
-                session1,
-                session2,
-                session3,
-                size,
-                offset,
-                data,
-            )
+        password_auth = self._password_auth(
+            "nv_read", auth_handle, (session1, session2, session3)
         )
-        return TPM2B_MAX_NV_BUFFER(_get_dptr(data, lib.Esys_Free))
+        python_data = self._ctx.nv_read(
+            auth_handle, nv_index, size, offset, password_auth
+        )
+        _require_result(python_data, "nv_read")
+        return TPM2B_MAX_NV_BUFFER(python_data)
 
     def nv_read_lock(
         self,
@@ -7044,14 +6617,13 @@ class ESAPI:
             auth_handle = nv_index
         _check_handle_type(nv_index, "nv_index")
         _check_handle_type(auth_handle, "auth_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        _chkrc(
-            lib.Esys_NV_ReadLock(
-                self._ctx, auth_handle, nv_index, session1, session2, session3
-            )
+        _check_session_types(session1, session2, session3)
+        password_auth = self._password_auth(
+            "nv_read_lock", auth_handle, (session1, session2, session3)
         )
+        if self._ctx.nv_read_lock(auth_handle, nv_index, password_auth):
+            return
+        _unsupported("nv_read_lock")
 
     def nv_change_auth(
         self,
@@ -7085,15 +6657,23 @@ class ESAPI:
         """
 
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        new_auth_cdata = _get_cdata(new_auth, TPM2B_DIGEST, "new_auth")
-        _chkrc(
-            lib.Esys_NV_ChangeAuth(
-                self._ctx, nv_index, session1, session2, session3, new_auth_cdata
-            )
+        _check_session_types(session1, session2, session3)
+        new_auth_value = _get_value(new_auth, TPM2B_DIGEST, "new_auth")
+        password_auth = self._ctx.password_auth(
+            nv_index, (session1, session2, session3)
         )
+        if password_auth is not None and self._ctx.nv_change_auth(
+            nv_index, new_auth_value, password_auth
+        ):
+            return
+        if (
+            session1 not in (ESYS_TR.NONE, ESYS_TR.PASSWORD)
+            and session2 == ESYS_TR.NONE
+            and session3 == ESYS_TR.NONE
+            and self._ctx.nv_change_auth_session(nv_index, new_auth_value, session1)
+        ):
+            return
+        _unsupported("nv_change_auth")
 
     def nv_certify(
         self,
@@ -7146,13 +6726,11 @@ class ESAPI:
         _check_handle_type(sign_handle, "sign_handle")
         _check_handle_type(auth_handle, "auth_handle")
         _check_handle_type(nv_index, "nv_index")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
-        qualifying_data_cdata = _get_cdata(
+        _check_session_types(session1, session2, session3)
+        qualifying_data_value = _get_value(
             qualifying_data, TPM2B_DATA, "qualifying_data"
         )
-        in_scheme_cdata = _get_cdata(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
+        in_scheme_value = _get_value(in_scheme, TPMT_SIG_SCHEME, "in_scheme")
 
         if not isinstance(size, int):
             raise TypeError(f"Expected size to be of type int, got: {type(size)}")
@@ -7160,28 +6738,23 @@ class ESAPI:
         if not isinstance(offset, int):
             raise TypeError(f"Expected offset to be of type int, got: {type(offset)}")
 
-        certify_info = ffi.new("TPM2B_ATTEST **")
-        signature = ffi.new("TPMT_SIGNATURE **")
-        _chkrc(
-            lib.Esys_NV_Certify(
-                self._ctx,
-                sign_handle,
-                auth_handle,
-                nv_index,
-                session1,
-                session2,
-                session3,
-                qualifying_data_cdata,
-                in_scheme_cdata,
-                size,
-                offset,
-                certify_info,
-                signature,
-            )
+        auths = self._password_auths(
+            "nv_certify", (sign_handle, auth_handle), (session1, session2, session3)
         )
+        result = self._ctx.nv_certify(
+            sign_handle,
+            auth_handle,
+            nv_index,
+            qualifying_data_value,
+            in_scheme_value,
+            size,
+            offset,
+            auths,
+        )
+        _require_result(result, "nv_certify")
         return (
-            TPM2B_ATTEST(_get_dptr(certify_info, lib.Esys_Free)),
-            TPMT_SIGNATURE(_get_dptr(signature, lib.Esys_Free)),
+            TPM2B_ATTEST(result[0]),
+            TPMT_SIGNATURE(result[1]),
         )
 
     def act_set_timeout(
@@ -7214,21 +6787,18 @@ class ESAPI:
 
         TPM Command: TPM2_ACT_SetTimeout
         """
-        if not _lib_version_atleast("tss2-esys", "3.1.0"):
-            raise NotImplementedError(
-                "act_set_timeout requires tss2-esys 3.1.0 or higher"
-            )
-
         _check_handle_type(act_handle, "act_handle")
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        _chkrc(
-            lib.Esys_ACT_SetTimeout(
-                self._ctx, act_handle, session1, session2, session3, start_timeout
-            )
-        )
+        if (session1, session2, session3) == (
+            ESYS_TR.PASSWORD,
+            ESYS_TR.NONE,
+            ESYS_TR.NONE,
+        ):
+            self._ctx.act_set_timeout(act_handle, start_timeout)
+            return
+
+        _unsupported("act_set_timeout")
 
     def vendor_tcg_test(
         self,
@@ -7262,19 +6832,16 @@ class ESAPI:
         TPM Command: TPM2_Vendor_TCG_Test
         """
 
-        input_data_cdata = _get_cdata(input_data, TPM2B_DATA, "input_data")
+        input_data_value = _get_value(input_data, TPM2B_DATA, "input_data")
 
-        _check_handle_type(session1, "session1")
-        _check_handle_type(session2, "session2")
-        _check_handle_type(session3, "session3")
+        _check_session_types(session1, session2, session3)
 
-        output_data = ffi.new("TPM2B_DATA **")
-        _chkrc(
-            lib.Esys_Vendor_TCG_Test(
-                self._ctx, session1, session2, session3, input_data_cdata, output_data
-            )
-        )
-        return TPM2B_DATA(_get_dptr(output_data, lib.Esys_Free))
+        if all(session == ESYS_TR.NONE for session in (session1, session2, session3)):
+            result = self._ctx.vendor_tcg_test(input_data_value)
+            if result is not None:
+                return TPM2B_DATA(result[0])
+
+        _unsupported("vendor_tcg_test")
 
     def load_blob(
         self, data: bytes, type_: int = _DEFAULT_LOAD_BLOB_SELECTOR
@@ -7292,20 +6859,16 @@ class ESAPI:
         Returns:
             ESYS_TR: The ESAPI handle to the loaded object.
         """
-        esys_handle = ffi.new("ESYS_TR *")
         if type_ == FAPI_ESYSBLOB.CONTEXTLOAD:
-            offs = ffi.new("size_t *", 0)
-            key_ctx = ffi.new("TPMS_CONTEXT *")
-            _chkrc(lib.Tss2_MU_TPMS_CONTEXT_Unmarshal(data, len(data), offs, key_ctx))
-            _chkrc(lib.Esys_ContextLoad(self._ctx, key_ctx, esys_handle))
-        elif type_ == FAPI_ESYSBLOB.DESERIALIZE:
-            _chkrc(lib.Esys_TR_Deserialize(self._ctx, data, len(data), esys_handle))
-        else:
-            raise ValueError(
-                f"Expected type_ to be FAPI_ESYSBLOB.CONTEXTLOAD or FAPI_ESYSBLOB.DESERIALIZE, got {type_}"
-            )
-
-        return ESYS_TR(esys_handle[0], ectx=self)
+            context, consumed = TPMS_CONTEXT.unmarshal(data)
+            if consumed != len(data):
+                raise ValueError("TPMS_CONTEXT blob has trailing data")
+            return self.context_load(context)
+        if type_ == FAPI_ESYSBLOB.DESERIALIZE:
+            return self.tr_deserialize(data)
+        raise ValueError(
+            f"Expected type_ to be FAPI_ESYSBLOB.CONTEXTLOAD or FAPI_ESYSBLOB.DESERIALIZE, got {type_}"
+        )
 
     def tr_serialize(self, esys_handle: ESYS_TR) -> bytes:
         """Serialization of an ESYS_TR into a byte buffer.
@@ -7337,12 +6900,7 @@ class ESAPI:
         """
         _check_handle_type(esys_handle, "esys_handle")
 
-        buffer_size = ffi.new("size_t *")
-        buffer = ffi.new("uint8_t **")
-        _chkrc(lib.Esys_TR_Serialize(self._ctx, esys_handle, buffer, buffer_size))
-        buffer_size = buffer_size[0]
-        buffer = _get_dptr(buffer, lib.Esys_Free)
-        return bytes(ffi.buffer(buffer, buffer_size))
+        return self._ctx.serialize_resource(esys_handle)
 
     def tr_deserialize(self, buffer: bytes) -> ESYS_TR:
         """Deserialization of an ESYS_TR from a byte buffer.
@@ -7372,43 +6930,17 @@ class ESAPI:
         if not isinstance(buffer, bytes):
             raise TypeError(f"Expected buffer to be of type bytes, got: {type(buffer)}")
 
-        esys_handle = ffi.new("ESYS_TR *")
-        _chkrc(lib.Esys_TR_Deserialize(self._ctx, buffer, len(buffer), esys_handle))
-
-        return ESYS_TR(esys_handle[0], ectx=self)
+        result = self._ctx.deserialize_resource(buffer)
+        return ESYS_TR(result, ectx=self)
 
     @staticmethod
     def _fixup_hierarchy(hierarchy: ESYS_TR) -> Union[TPM2_RH, ESYS_TR]:
-        """Fixup ESYS_TR values to TPM2_RH constants to work around tpm2-tss API change in 3.0.0.
-
-        In versions tpm2-tss version before 3.0.0 the TPM2_RH constants were used Esys_LoadExternal,
-        however the spec and API idioms dictate that an ESYS_TR should be used, and thus that change
-        was made. To keep the API constant always expect ESYS_TR's in the Python code and fix them
-        up under the hood for old ESAPI versions.
+        """Return the hierarchy handle used by the Python ESAPI.
 
         Args:
             hierarchy (ESYS_TR): The ESYS_TR object to map tp TPM2_RH constant.
 
         Returns:
-          The TPM2_RH.
-
-        Raises:
-            - ValueError: If a parameter is the incorrect value.
+          The hierarchy handle.
         """
-
-        if not _lib_version_atleast("tss2-esys", "3.0.0"):
-            fixup_map = {
-                ESYS_TR.NULL: TPM2_RH.NULL,
-                ESYS_TR.OWNER: TPM2_RH.OWNER,
-                ESYS_TR.PLATFORM: TPM2_RH.PLATFORM,
-                ESYS_TR.ENDORSEMENT: TPM2_RH.ENDORSEMENT,
-                ESYS_TR.PLATFORM_NV: TPM2_RH.PLATFORM_NV,
-            }
-            if hierarchy not in fixup_map:
-                raise RuntimeError(
-                    "Expected hierarchy to be one of ESYS_TR.NULL, ESYS_TR.PLATFORM, ESYS_TR.OWNER, ESYS_TR.ENDORSMENT, ESYS_TR.PLATFORM_NV"
-                )
-
-            hierarchy = fixup_map[hierarchy]
-
         return hierarchy

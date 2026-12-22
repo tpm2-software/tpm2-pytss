@@ -1,10 +1,6 @@
 setuptools_scm[toml]>=3.4.3
-cffi>=1.0.0
-pkgconfig
 cryptography>=3.0
 packaging
-pycparser
-cffi>=1.0.0
 cryptography>=3.0
 packaging
 pyyaml
@@ -12,4 +8,3 @@ pyyaml
 GitPython
 myst_parser
 sphinx_rtd_theme
-
